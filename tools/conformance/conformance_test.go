@@ -1,0 +1,322 @@
+// Package conformance checks the plugin against Traefik itself: run by
+// Traefik's plugin loader, on each interpreter it has, the plugin must make of
+// labels what Traefik's own decoder makes of them.
+package conformance
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	ptypes "github.com/traefik/paerser/types"
+	"github.com/traefik/traefik/v3/pkg/config/dynamic"
+	"github.com/traefik/traefik/v3/pkg/config/label"
+	"github.com/traefik/traefik/v3/pkg/plugins"
+	"github.com/traefik/traefik/v3/pkg/safe"
+)
+
+const (
+	module  = "github.com/dbpecka/traefik-plugin-stouter"
+	address = "127.0.0.1:4000"
+)
+
+type service struct {
+	Name    string            `json:"name"`
+	Port    int               `json:"port"`
+	Address string            `json:"address"`
+	Domains []string          `json:"domains"`
+	Meta    map[string]string `json:"meta"`
+}
+
+// runPlugin has Traefik load the plugin and returns the configuration Traefik
+// gets from it for services.
+func runPlugin(t *testing.T, runtime string, services []service) *dynamic.HTTPConfiguration {
+	t.Helper()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(services)
+	}))
+	t.Cleanup(api.Close)
+
+	// Traefik looks for local plugins in its working directory.
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	link := filepath.Join(dir, "plugins-local", "src", module)
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	local := map[string]plugins.LocalDescriptor{"stouter": {ModuleName: module}}
+	if err := plugins.SetupLocalPlugins(local); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := plugins.NewBuilder(nil, nil, local, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := builder.BuildProvider("stouter", map[string]any{
+		"pollInterval": "20s",
+		"instances": []any{map[string]any{
+			"name": "home", "endpoint": api.URL, "ruleTemplate": "Host(`{{ .Name }}.test`)",
+			"defaultEntryPoints": []any{"websecure"}, "certResolver": "le",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Init(); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := safe.NewPool(context.Background())
+	t.Cleanup(pool.Stop)
+	messages := make(chan dynamic.Message, 1)
+	if err := provider.Provide(messages, pool); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-messages:
+		return msg.Configuration.HTTP
+	case <-time.After(30 * time.Second):
+		t.Fatal("the plugin sent no configuration")
+		return nil
+	}
+}
+
+// labelCase is a set of labels, of a service of its own. NAME in them stands
+// for a name no other case uses.
+type labelCase map[string]string
+
+// settings returns a label for every setting of struct type t that labels can
+// reach, and for each struct that can be turned on or off, both.
+func settings(t *testing.T, st reflect.Type, prefix string) []labelCase {
+	t.Helper()
+	var cases []labelCase
+	one := func(name, value string) { cases = append(cases, labelCase{name: value}) }
+
+	for i := range st.NumField() {
+		f := st.Field(i)
+		if !f.IsExported() || f.Tag.Get("label") == "-" {
+			continue
+		}
+		ft := deref(f.Type)
+		if f.Anonymous {
+			cases = append(cases, settings(t, ft, prefix)...)
+			continue
+		}
+		path := prefix + "." + strings.ToLower(f.Name)
+		if name := f.Tag.Get("label-slice-as-struct"); name != "" {
+			cases = append(cases, settings(t, deref(ft.Elem()), prefix+"."+name)...)
+			continue
+		}
+		if f.Tag.Get("label") == "allowEmpty" && ft.Kind() == reflect.Struct {
+			one(path, "true")
+			one(path, "")
+			one(path, "false")
+		}
+
+		switch {
+		case ft == reflect.TypeFor[ptypes.Duration]():
+			one(path, "90s")
+			one(path, "7") // Seconds.
+		case ft.Kind() == reflect.Struct:
+			cases = append(cases, settings(t, ft, path)...)
+		case ft.Kind() == reflect.String:
+			one(path, "text, with a comma")
+			one(path, "")
+		case ft.Kind() == reflect.Bool:
+			one(path, "true")
+			one(path, "false")
+		case ft.Kind() == reflect.Int, ft.Kind() == reflect.Int64:
+			one(path, "42")
+			one(path, "0")
+		case ft.Kind() == reflect.Slice && ft.Elem().Kind() == reflect.String:
+			one(path, "a, b,c")
+			one(path, "")
+		case ft.Kind() == reflect.Slice:
+			elem := settings(t, deref(ft.Elem()), path+"[0]")
+			cases = append(cases, elem...)
+			cases = append(cases, both(elem, settings(t, deref(ft.Elem()), path+"[1]")))
+		case ft.Kind() == reflect.Map && ft.Elem().Kind() == reflect.String:
+			cases = append(cases, labelCase{path + ".X-One": "1", path + ".dotted.name": "2"})
+		case ft.Kind() == reflect.Map && ft.Elem().Kind() == reflect.Int:
+			cases = append(cases, labelCase{path + ".404": "200", path + ".500-503": "500"})
+		case ft.Kind() == reflect.Map && ft.Elem().Kind() == reflect.Map:
+			cases = append(cases, labelCase{
+				path + ".one.text": "x", path + ".one.deep.er": "true", path + ".one.list[0].a": "1",
+				path + ".one.list[1].a": "2", path + ".two.names[0]": "n",
+			})
+		default:
+			t.Fatalf("%s: no sample for %s", path, ft)
+		}
+	}
+	return cases
+}
+
+// both is every label of a and b in one case.
+func both(a, b []labelCase) labelCase {
+	all := labelCase{}
+	for _, cases := range [][]labelCase{a, b} {
+		for _, c := range cases {
+			for name, value := range c {
+				if _, ok := all[name]; !ok { // The first sample is the fullest.
+					all[name] = value
+				}
+			}
+		}
+	}
+	return all
+}
+
+func deref(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t
+}
+
+func TestLabelsDecodeAsInTraefik(t *testing.T) {
+	routers := settings(t, reflect.TypeFor[dynamic.Router](), "traefik.http.routers.NAME")
+	services := settings(t, reflect.TypeFor[dynamic.Service](), "traefik.http.services.NAME")
+	middlewares := settings(t, reflect.TypeFor[dynamic.Middleware](), "traefik.http.middlewares.NAME")
+
+	for _, c := range services {
+		// A service needs one, for the plugin as for Docker's provider.
+		if !strings.Contains(fmt.Sprint(c), ".loadbalancer.") {
+			c["traefik.http.services.NAME.loadbalancer.passhostheader"] = "true"
+		}
+	}
+
+	var cases []labelCase
+	for _, kind := range [][]labelCase{routers, services, middlewares} {
+		cases = append(cases, kind...)
+		cases = append(cases, both(kind, nil))
+	}
+	cases = append(cases, both(append(routers, services...), middlewares),
+		labelCase{ // As people write them.
+			"traefik.HTTP.Routers.NAME.Rule":                                      "Host(`a.test`) && PathPrefix(`/v1`)",
+			"traefik.http.routers.NAME.middlewares":                               "NAME,auth@file",
+			"traefik.http.middlewares.NAME.RateLimit.average":                     "50",
+			"traefik.http.middlewares.NAME.ratelimit.sourcecriterion.requesthost": "true",
+			"traefik.http.services.NAME.loadBalancer.sticky.cookie.name":          "c",
+		})
+
+	var tested []labelCase
+	var stouter []service
+	for _, c := range cases {
+		name := fmt.Sprintf("c%d", len(tested))
+		labels := labelCase{}
+		for key, value := range c {
+			lower := strings.ToLower(key)
+			if strings.HasSuffix(lower, ".server.url") || strings.HasSuffix(lower, ".server.port") {
+				continue // Stouter's to say: the plugin refuses them.
+			}
+			labels[strings.ReplaceAll(key, "NAME", name)] = strings.ReplaceAll(value, "NAME", name)
+		}
+		if len(labels) == 0 {
+			continue
+		}
+		tested = append(tested, labels)
+		stouter = append(stouter, service{Name: name, Port: 4000, Address: address, Meta: labels})
+	}
+	t.Logf("%d sets of labels", len(tested))
+
+	for _, runtime := range []string{plugins.YaegiV1, plugins.YaegiV2} {
+		t.Run(runtime, func(t *testing.T) {
+			got := runPlugin(t, runtime, stouter)
+			for i, labels := range tested {
+				name := fmt.Sprintf("c%d", i)
+				conf, err := label.DecodeConfiguration(labels)
+				if err != nil {
+					t.Fatalf("%v: Traefik: %v", labels, err)
+				}
+				want := asProvided(conf.HTTP, name, labels)
+				compare(t, labels, "router", want.Routers[name], got.Routers[name])
+				compare(t, labels, "service", want.Services[name], got.Services[name])
+				compare(t, labels, "middleware", want.Middlewares[name], got.Middlewares[name])
+			}
+		})
+	}
+}
+
+// asProvided fills in what labels leave out as the plugin should.
+func asProvided(http *dynamic.HTTPConfiguration, name string, labels labelCase) *dynamic.HTTPConfiguration {
+	for _, s := range http.Services {
+		if len(s.LoadBalancer.Servers) == 0 {
+			s.LoadBalancer.Servers = []dynamic.Server{{}}
+		}
+		server := &s.LoadBalancer.Servers[0]
+		if server.Scheme == "" {
+			server.Scheme = "http"
+		}
+		server.URL, server.Scheme = server.Scheme+"://"+address, ""
+	}
+	for _, r := range http.Routers {
+		if r.Rule == "" {
+			r.Rule = "Host(`" + name + ".test`)"
+		}
+		if r.Service == "" {
+			r.Service = "stouter-home-" + name
+			if len(http.Services) > 0 {
+				r.Service = name
+			}
+		}
+		if r.EntryPoints == nil {
+			r.EntryPoints = []string{"websecure"}
+		}
+		if _, off := labels["traefik.http.routers."+name+".tls"]; r.TLS == nil && !off {
+			r.TLS = &dynamic.RouterTLSConfig{CertResolver: "le"}
+		}
+	}
+	return http
+}
+
+func compare(t *testing.T, labels labelCase, kind string, want, got any) {
+	t.Helper()
+	if !reflect.DeepEqual(want, got) {
+		w, _ := json.Marshal(want)
+		g, _ := json.Marshal(got)
+		t.Errorf("labels %v:\n %s, by Traefik: %s\n %s, by the plugin: %s", labels, kind, w, kind, g)
+	}
+}
+
+// Services without labels keep the names, and all else, they had before the
+// plugin knew labels.
+func TestWithoutLabels(t *testing.T) {
+	for _, runtime := range []string{plugins.YaegiV1, plugins.YaegiV2} {
+		t.Run(runtime, func(t *testing.T) {
+			got := runPlugin(t, runtime, []service{
+				{Name: "plain", Address: address},
+				{Name: "grpc", Address: address, Domains: []string{"g.test", "h.test"}, Meta: map[string]string{"traefik.scheme": "h2c", "owner": "me"}},
+			})
+			b, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := `{"routers":{` +
+				`"stouter-home-grpc":{"entryPoints":["websecure"],"service":"stouter-home-grpc","rule":"Host(` + "`g.test`) || Host(`h.test`" + `)","tls":{"certResolver":"le","domains":[{"main":"g.test","sans":["h.test"]}]}},` +
+				`"stouter-home-plain":{"entryPoints":["websecure"],"service":"stouter-home-plain","rule":"Host(` + "`plain.test`" + `)","tls":{"certResolver":"le"}}},` +
+				`"services":{` +
+				`"stouter-home-grpc":{"loadBalancer":{"servers":[{"url":"h2c://` + address + `"}],"passHostHeader":null}},` +
+				`"stouter-home-plain":{"loadBalancer":{"servers":[{"url":"http://` + address + `"}],"passHostHeader":null}}}}`
+			if string(b) != want {
+				t.Errorf("got  %s\nwant %s", b, want)
+			}
+		})
+	}
+}

@@ -39,6 +39,9 @@ type InstanceConfig struct {
 	RuleTemplate       string   `json:"ruleTemplate,omitempty"`
 	DefaultEntryPoints []string `json:"defaultEntryPoints,omitempty"`
 	CertResolver       string   `json:"certResolver,omitempty"`
+	// AllowedLabels are the Traefik labels (`http.routers`, ...) that services
+	// may carry in their meta.
+	AllowedLabels []string `json:"allowedLabels,omitempty"`
 }
 
 // CreateConfig returns a Config populated with sensible defaults.
@@ -71,7 +74,8 @@ type StouterService struct {
 }
 
 // metaSchemeKey is the meta key consulted to override the URL scheme used
-// when proxying to a service (e.g. "h2c" for gRPC backends).
+// when proxying to a service (e.g. "h2c" for gRPC backends). It is short for
+// the label traefik.http.services.NAME.loadbalancer.server.scheme.
 const metaSchemeKey = "traefik.scheme"
 
 // ---------------------------------------------------------------------------
@@ -81,6 +85,12 @@ const metaSchemeKey = "traefik.scheme"
 // DynConfig is the top-level dynamic configuration sent to Traefik.
 type DynConfig struct {
 	HTTP *HTTPConfig `json:"http,omitempty"`
+
+	// What services' labels define: `routers`, `services` and `middlewares`
+	// by name, in their JSON form. Marshaled with HTTP's.
+	labelled map[string]map[string]interface{}
+	// What is wrong with the services' labels, to be logged.
+	problems []string
 }
 
 // MarshalJSON implements json.Marshaler so *DynConfig satisfies the channel
@@ -89,10 +99,39 @@ type DynConfig struct {
 // so we build a plain map instead.
 func (d *DynConfig) MarshalJSON() ([]byte, error) {
 	m := make(map[string]interface{}, 1)
-	if d.HTTP != nil {
+	if len(d.labelled) > 0 {
+		m["http"] = d.mergedHTTP()
+	} else if d.HTTP != nil {
 		m["http"] = d.HTTP
 	}
 	return json.Marshal(m)
+}
+
+// mergedHTTP is HTTP and what labels define, as one JSON object.
+func (d *DynConfig) mergedHTTP() map[string]map[string]interface{} {
+	http := make(map[string]map[string]interface{})
+	for kind, objects := range d.labelled {
+		http[kind] = make(map[string]interface{})
+		for name, obj := range objects {
+			http[kind][name] = obj
+		}
+	}
+	if d.HTTP == nil {
+		return http
+	}
+	if len(d.HTTP.Routers) > 0 && http["routers"] == nil {
+		http["routers"] = make(map[string]interface{})
+	}
+	for name, router := range d.HTTP.Routers {
+		http["routers"][name] = router
+	}
+	if len(d.HTTP.Services) > 0 && http["services"] == nil {
+		http["services"] = make(map[string]interface{})
+	}
+	for name, service := range d.HTTP.Services {
+		http["services"][name] = service
+	}
+	return http
 }
 
 // HTTPConfig contains the dynamic HTTP routers and services.
@@ -142,11 +181,12 @@ type Server struct {
 
 // instance is the compiled runtime form of an InstanceConfig.
 type instance struct {
-	name         string
-	endpoint     string
-	ruleTpl      *template.Template
-	entryPoints  []string
-	certResolver string
+	name          string
+	endpoint      string
+	ruleTpl       *template.Template
+	entryPoints   []string
+	certResolver  string
+	allowedLabels [][]string // Split at the dots; none are allowed if empty.
 }
 
 // Provider implements the Traefik provider plugin interface.
@@ -205,12 +245,18 @@ func New(_ context.Context, config *Config, name string) (*Provider, error) {
 			certResolver = "acme"
 		}
 
+		allowedLabels, err := parseAllowedLabels(ic.AllowedLabels)
+		if err != nil {
+			return nil, fmt.Errorf("instance %q: %w", ic.Name, err)
+		}
+
 		instances[i] = instance{
-			name:         ic.Name,
-			endpoint:     ic.Endpoint,
-			ruleTpl:      tpl,
-			entryPoints:  eps,
-			certResolver: certResolver,
+			name:          ic.Name,
+			endpoint:      ic.Endpoint,
+			ruleTpl:       tpl,
+			entryPoints:   eps,
+			certResolver:  certResolver,
+			allowedLabels: allowedLabels,
 		}
 	}
 
@@ -263,11 +309,22 @@ func (p *Provider) poll(ctx context.Context, cfgChan chan<- json.Marshaler) {
 	cache := make(map[string][]StouterService, len(p.instances))
 
 	var lastHash string
+	// The problems found last time, so each is logged once, not every poll.
+	logged := make(map[string]bool)
 
 	for {
 		p.refreshAll(cache)
 
 		cfg := buildDynamicConfig(p.instances, cache)
+		current := make(map[string]bool, len(cfg.problems))
+		for _, problem := range cfg.problems {
+			if !logged[problem] && !current[problem] {
+				log.Printf("[stouter] %s", problem)
+			}
+			current[problem] = true
+		}
+		logged = current
+
 		hash := hashConfig(cfg)
 		if hash != lastHash {
 			var msg json.Marshaler = cfg
@@ -351,64 +408,81 @@ func fetchServices(client *http.Client, endpoint string) ([]StouterService, erro
 // buildDynamicConfig produces a Traefik dynamic configuration containing the
 // union of routers/services across all instances. Keys are namespaced by
 // instance name as `stouter-{instance}-{service}` to avoid collisions when
-// two instances expose a service with the same name.
+// two instances expose a service with the same name. What services' labels
+// name keeps the name they give it.
 func buildDynamicConfig(instances []instance, cache map[string][]StouterService) *DynConfig {
 	routers := make(map[string]*Router)
 	svcMap := make(map[string]*Service)
+	labelledRouters := newLabelledObjects("router")
+	labelledServices := newLabelledObjects("service")
+	labelledMiddlewares := newLabelledObjects("middleware")
+	var problems []string
 
 	for _, inst := range instances {
-		services, ok := cache[inst.name]
-		if !ok {
-			continue
-		}
-		for _, svc := range services {
-			key := "stouter-" + inst.name + "-" + svc.Name
+		// In a fixed order, as the API's isn't, for merging labels' objects.
+		services := append([]StouterService(nil), cache[inst.name]...)
+		sort.Slice(services, func(i, j int) bool { return services[i].Name < services[j].Name })
 
-			var rule string
-			if len(svc.Domains) > 0 {
-				parts := make([]string, len(svc.Domains))
-				for i, d := range svc.Domains {
-					parts[i] = fmt.Sprintf("Host(`%s`)", d)
-				}
-				rule = strings.Join(parts, " || ")
-			} else {
-				var ruleBuf bytes.Buffer
-				if err := inst.ruleTpl.Execute(&ruleBuf, svc); err != nil {
-					log.Printf("[stouter] instance %q: rule template error for %q: %v", inst.name, svc.Name, err)
+		for _, svc := range services {
+			key := defaultKey(inst, svc)
+			origin := fmt.Sprintf("instance %q: service %q", inst.name, svc.Name)
+
+			labels, unknown := httpLabels(svc.Meta)
+			for _, name := range unknown {
+				problems = append(problems, fmt.Sprintf("%s: label %s isn't supported: ignored", origin, name))
+			}
+
+			if len(labels) == 0 {
+				router, err := defaultRouter(inst, svc)
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("%s: %v", origin, err))
 					continue
 				}
-				rule = ruleBuf.String()
+				routers[key] = router
+				svcMap[key] = defaultService(svc)
+				continue
 			}
 
-			tls := &RouterTLS{CertResolver: inst.certResolver}
-			if len(svc.Domains) > 0 {
-				d := Domain{Main: svc.Domains[0]}
-				if len(svc.Domains) > 1 {
-					d.SANs = append([]string(nil), svc.Domains[1:]...)
-				}
-				tls.Domains = []Domain{d}
+			cfg, err := buildLabelled(inst, svc, labels)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
+				continue
 			}
-
-			routers[key] = &Router{
-				Rule:        rule,
-				Service:     key,
-				EntryPoints: inst.entryPoints,
-				TLS:         tls,
+			if cfg.defaultRouter != nil {
+				routers[key] = cfg.defaultRouter
 			}
-
-			scheme := "http"
-			if s := svc.Meta[metaSchemeKey]; s != "" {
-				scheme = s
+			if cfg.defaultService != nil {
+				svcMap[key] = cfg.defaultService
 			}
-
-			svcMap[key] = &Service{
-				LoadBalancer: &LoadBalancer{
-					Servers: []Server{
-						{URL: fmt.Sprintf("%s://%s", scheme, svc.Address)},
-					},
-				},
-			}
+			problems = append(problems, labelledRouters.add(origin, cfg.routers)...)
+			problems = append(problems, labelledServices.add(origin, cfg.services)...)
+			problems = append(problems, labelledMiddlewares.add(origin, cfg.middlewares)...)
 		}
+	}
+
+	// A label can't take the place of another service's default.
+	for _, name := range sortedObjectKeys(labelledRouters.objects) {
+		if _, ok := routers[name]; ok {
+			problems = append(problems, fmt.Sprintf("%s: router %q is another service's: ignored", labelledRouters.origins[name], name))
+			delete(labelledRouters.objects, name)
+		}
+	}
+	for _, name := range sortedObjectKeys(labelledServices.objects) {
+		if _, ok := svcMap[name]; ok {
+			problems = append(problems, fmt.Sprintf("%s: service %q is another service's: ignored", labelledServices.origins[name], name))
+			delete(labelledServices.objects, name)
+		}
+	}
+
+	labelled := make(map[string]map[string]interface{})
+	if len(labelledRouters.objects) > 0 {
+		labelled["routers"] = labelledRouters.objects
+	}
+	if len(labelledServices.objects) > 0 {
+		labelled["services"] = labelledServices.objects
+	}
+	if len(labelledMiddlewares.objects) > 0 {
+		labelled["middlewares"] = labelledMiddlewares.objects
 	}
 
 	return &DynConfig{
@@ -416,56 +490,90 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 			Routers:  routers,
 			Services: svcMap,
 		},
+		labelled: labelled,
+		problems: problems,
 	}
 }
 
-// canonicalJSON returns a deterministic JSON representation of cfg by sorting
-// map keys, so the output is stable across calls regardless of Go's random map
-// iteration order.
-func canonicalJSON(cfg *DynConfig) []byte {
-	if cfg == nil || cfg.HTTP == nil {
-		return []byte("{}")
-	}
-
-	type canonicalEntry struct {
-		Key     string   `json:"key"`
-		Router  *Router  `json:"router,omitempty"`
-		Service *Service `json:"service,omitempty"`
-	}
-
-	routerKeys := make([]string, 0, len(cfg.HTTP.Routers))
-	for k := range cfg.HTTP.Routers {
-		routerKeys = append(routerKeys, k)
-	}
-	sort.Strings(routerKeys)
-
-	serviceKeys := make([]string, 0, len(cfg.HTTP.Services))
-	for k := range cfg.HTTP.Services {
-		serviceKeys = append(serviceKeys, k)
-	}
-	sort.Strings(serviceKeys)
-
-	routers := make([]canonicalEntry, len(routerKeys))
-	for i, k := range routerKeys {
-		routers[i] = canonicalEntry{Key: k, Router: cfg.HTTP.Routers[k]}
-	}
-
-	services := make([]canonicalEntry, len(serviceKeys))
-	for i, k := range serviceKeys {
-		services[i] = canonicalEntry{Key: k, Service: cfg.HTTP.Services[k]}
-	}
-
-	out := struct {
-		Routers  []canonicalEntry `json:"routers"`
-		Services []canonicalEntry `json:"services"`
-	}{routers, services}
-
-	data, _ := json.Marshal(out)
-	return data
+// defaultKey names the router and the service of one that no labels name.
+func defaultKey(inst instance, svc StouterService) string {
+	return "stouter-" + inst.name + "-" + svc.Name
 }
 
-// hashConfig returns a deterministic hash of the config, used for change
-// detection so we only push updates when something actually changed.
+// defaultRule matches the service's domains or, if it has none, what the
+// instance's template says.
+func defaultRule(inst instance, svc StouterService) (string, error) {
+	if len(svc.Domains) > 0 {
+		parts := make([]string, len(svc.Domains))
+		for i, d := range svc.Domains {
+			parts[i] = fmt.Sprintf("Host(`%s`)", d)
+		}
+		return strings.Join(parts, " || "), nil
+	}
+	var ruleBuf bytes.Buffer
+	if err := inst.ruleTpl.Execute(&ruleBuf, svc); err != nil {
+		return "", fmt.Errorf("rule template error: %w", err)
+	}
+	return ruleBuf.String(), nil
+}
+
+// defaultTLS has the instance's cert resolver, and the service's domains if
+// they are what the router matches.
+func defaultTLS(inst instance, svc StouterService, matchesDomains bool) *RouterTLS {
+	tls := &RouterTLS{CertResolver: inst.certResolver}
+	if matchesDomains && len(svc.Domains) > 0 {
+		d := Domain{Main: svc.Domains[0]}
+		if len(svc.Domains) > 1 {
+			d.SANs = append([]string(nil), svc.Domains[1:]...)
+		}
+		tls.Domains = []Domain{d}
+	}
+	return tls
+}
+
+func defaultRouter(inst instance, svc StouterService) (*Router, error) {
+	rule, err := defaultRule(inst, svc)
+	if err != nil {
+		return nil, err
+	}
+	return &Router{
+		Rule:        rule,
+		Service:     defaultKey(inst, svc),
+		EntryPoints: inst.entryPoints,
+		TLS:         defaultTLS(inst, svc, true),
+	}, nil
+}
+
+func defaultService(svc StouterService) *Service {
+	return &Service{
+		LoadBalancer: &LoadBalancer{
+			Servers: []Server{{URL: serverURL(svc, "")}},
+		},
+	}
+}
+
+// serverURL is where stouter proxies svc. Its scheme is the one given, or
+// else its meta's, or else http.
+func serverURL(svc StouterService, scheme string) string {
+	if scheme == "" {
+		scheme = svc.Meta[metaSchemeKey]
+	}
+	if scheme == "" {
+		scheme = "http"
+	}
+	return fmt.Sprintf("%s://%s", scheme, svc.Address)
+}
+
+// hashConfig returns a deterministic form of the config (JSON sorts maps by
+// key), used for change detection so we only push updates when something
+// actually changed.
 func hashConfig(cfg *DynConfig) string {
-	return string(canonicalJSON(cfg))
+	if cfg == nil {
+		return "{}"
+	}
+	data, err := cfg.MarshalJSON()
+	if err != nil {
+		return fmt.Sprintf("error: %v", err)
+	}
+	return string(data)
 }

@@ -1,0 +1,358 @@
+package traefik_plugin_stouter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// tools/conformance checks how labels decode, against Traefik. These tests
+// are of what the plugin does with them.
+
+func labelInstance(t *testing.T, name string, allowed ...string) instance {
+	t.Helper()
+	p, err := New(context.Background(), &Config{PollInterval: "1s", Instances: []InstanceConfig{{
+		Name: name, Endpoint: "http://x", RuleTemplate: "Host(`{{ .Name }}.local`)",
+		DefaultEntryPoints: []string{"websecure"}, CertResolver: "le", AllowedLabels: allowed,
+	}}}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.instances[0]
+}
+
+func svcWith(name, address string, meta map[string]string) StouterService {
+	return StouterService{Name: name, Address: address, Meta: meta}
+}
+
+// build returns the JSON sent to Traefik for one instance's services, as
+// kind -> name -> object, and the problems.
+func build(t *testing.T, inst instance, services ...StouterService) (map[string]map[string]string, []string) {
+	t.Helper()
+	return parse(t, buildDynamicConfig([]instance{inst}, map[string][]StouterService{inst.name: services}))
+}
+
+func parse(t *testing.T, cfg *DynConfig) (map[string]map[string]string, []string) {
+	t.Helper()
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		HTTP map[string]map[string]json.RawMessage `json:"http"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]map[string]string{}
+	for kind, objects := range parsed.HTTP {
+		out[kind] = map[string]string{}
+		for name, raw := range objects {
+			out[kind][name] = string(raw)
+		}
+	}
+	return out, cfg.problems
+}
+
+func expect(t *testing.T, what, got, want string) {
+	t.Helper()
+	if got != want {
+		t.Errorf("%s:\n got %s\nwant %s", what, got, want)
+	}
+}
+
+func expectProblem(t *testing.T, problems []string, parts ...string) {
+	t.Helper()
+	for _, p := range problems {
+		all := true
+		for _, part := range parts {
+			all = all && strings.Contains(p, part)
+		}
+		if all {
+			return
+		}
+	}
+	t.Errorf("no problem with %q in %q", parts, problems)
+}
+
+func TestLabelledRouter(t *testing.T) {
+	svc := svcWith("api", "127.0.0.1:4000", map[string]string{
+		"traefik.http.routers.api.rule":                             "Host(`api.example.com`) && PathPrefix(`/v1`)",
+		"traefik.http.routers.api.middlewares":                      "limit, auth@file",
+		"traefik.http.middlewares.limit.ratelimit.average":          "50",
+		"traefik.http.routers.plain.entrypoints":                    "web",
+		"traefik.http.routers.plain.tls":                            "false",
+		"traefik.http.routers.plain.priority":                       "7",
+		"traefik.http.middlewares.gz.compress":                      "true",
+		"traefik.http.middlewares.gz.compress.minresponsebodybytes": "10",
+	})
+	svc.Domains = []string{"a.com", "b.com"}
+	got, problems := build(t, labelInstance(t, "home"), svc)
+	if len(problems) > 0 {
+		t.Error(problems)
+	}
+	// Its own rule: the domains aren't what it matches, so not its TLS's.
+	expect(t, "api", got["routers"]["api"],
+		`{"entryPoints":["websecure"],"middlewares":["limit","auth@file"],"rule":"Host(`+"`api.example.com`) \\u0026\\u0026 PathPrefix(`/v1`"+`)","service":"stouter-home-api","tls":{"certResolver":"le"}}`)
+	expect(t, "plain", got["routers"]["plain"],
+		`{"entryPoints":["web"],"priority":7,"rule":"Host(`+"`a.com`) || Host(`b.com`"+`)","service":"stouter-home-api"}`)
+	if len(got["routers"]) != 2 {
+		t.Errorf("a default router beside the labels': %v", got["routers"])
+	}
+	expect(t, "service", got["services"]["stouter-home-api"], `{"loadBalancer":{"servers":[{"url":"http://127.0.0.1:4000"}]}}`)
+	expect(t, "limit", got["middlewares"]["limit"], `{"rateLimit":{"average":50,"burst":1,"period":"1s"}}`)
+}
+
+// Labels for a middleware or a service alone leave the default router.
+func TestLabelsWithoutRouter(t *testing.T) {
+	inst := labelInstance(t, "home")
+	got, _ := build(t, inst, svcWith("api", "h:1", map[string]string{
+		"traefik.scheme": "h2c",
+		"traefik.http.services.mine.loadbalancer.passhostheader": "false",
+	}))
+	expect(t, "router", got["routers"]["stouter-home-api"],
+		`{"rule":"Host(`+"`api.local`"+`)","service":"mine","entryPoints":["websecure"],"tls":{"certResolver":"le"}}`)
+	expect(t, "service", got["services"]["mine"],
+		`{"loadBalancer":{"passHostHeader":false,"responseForwarding":{"flushInterval":"100ms"},"servers":[{"url":"h2c://h:1"}],"strategy":"wrr"}}`)
+	if len(got["services"]) != 1 {
+		t.Errorf("services: %v", got["services"])
+	}
+
+	got, _ = build(t, inst, svcWith("api", "h:1", map[string]string{
+		"traefik.scheme": "h2c",
+		"traefik.http.services.mine.loadbalancer.server.scheme": "https",
+	}))
+	if !strings.Contains(got["services"]["mine"], `"servers":[{"url":"https://h:1"}]`) {
+		t.Errorf("the label's scheme doesn't win: %s", got["services"]["mine"])
+	}
+
+	got, problems := build(t, inst, svcWith("api", "h:1", map[string]string{
+		"traefik.http.services.a.loadbalancer.passhostheader": "false",
+		"traefik.http.services.b.loadbalancer.passhostheader": "true",
+	}))
+	if len(got["routers"]) != 0 || len(got["services"]) != 2 || len(problems) != 0 {
+		t.Errorf("two services: %v %v", got, problems)
+	}
+}
+
+// A service with a bad label isn't routed at all, and the others still are.
+func TestBadLabels(t *testing.T) {
+	for label, c := range map[string]struct{ value, problem string }{
+		"traefik.http.routers.api.rul":                          {"x", "no such setting"},
+		"traefik.http.routers.api.priority":                     {"high", "isn't a whole number"},
+		"traefik.http.routers.api":                              {"x", "needs settings"},
+		"traefik.http":                                          {"x", "allowedLabels"},
+		"traefik.http.routers..rule":                            {"x", "empty element"},
+		"traefik.http.routers.api.rule.more":                    {"x", "no settings of its own"},
+		"traefik.http.routers.api.middlewares[0]":               {"x", "comma-separated"},
+		"traefik.http.routers.api.tls.domains.main":             {"x", "write domains[0].main"},
+		"traefik.http.routers.api.[0]":                          {"x", "indexes nothing"},
+		"traefik.http.middlewares.m.compress.nope":              {"x", "no such setting"},
+		"traefik.http.middlewares.m.stripprefix.forceslash":     {"maybe", "true or false"},
+		"traefik.http.middlewares.m.ratelimit.period":           {"soon", "isn't a duration"},
+		"traefik.http.middlewares.m.ratelimit":                  {"true", "needs settings"},
+		"traefik.http.services.s.loadbalancer.server.port":      {"80", "stouter assigns"},
+		"traefik.http.services.s.loadbalancer.server.url":       {"http://x", "stouter assigns"},
+		"traefik.http.services.s.weighted.services[0].name":     {"x", "no such setting"},
+		"traefik.http.serverstransports.t.insecureskipverify":   {"true", "allowedLabels"},
+		"traefik.http.routers.api.service":                      {"api@internal", "http.routers.api.service"},
+		"traefik.http.routers.api.middlewares":                  {"a, Dash@Internal", "@internal"},
+		"traefik.http.middlewares.m.chain.middlewares":          {"x@internal", "@internal"},
+		"traefik.http.middlewares.m.errors.service":             {"api@internal", "@internal"},
+		"traefik.http.services.s.loadbalancer.serverstransport": {"x@internal", "@internal"},
+	} {
+		got, problems := build(t, labelInstance(t, "home"),
+			svcWith("bad", "h:1", map[string]string{label: c.value, "traefik.http.middlewares.ok.addprefix.prefix": "/x"}),
+			svcWith("good", "h:2", nil))
+		expectProblem(t, problems, `service "bad": not routed`, c.problem)
+		if len(got["routers"]) != 1 || len(got["services"]) != 1 || len(got["middlewares"]) != 0 || got["routers"]["stouter-home-good"] == "" {
+			t.Errorf("%s: %v", label, got)
+		}
+	}
+
+	_, problems := build(t, labelInstance(t, "home"), svcWith("bad", "h:1", map[string]string{
+		"traefik.http.routers.r.priority":                     "1",
+		"traefik.http.services.a.loadbalancer.passhostheader": "false",
+		"traefik.http.services.b.loadbalancer.passhostheader": "true",
+	}))
+	expectProblem(t, problems, "not routed", "several")
+}
+
+func TestUnsupportedLabels(t *testing.T) {
+	got, problems := build(t, labelInstance(t, "home"), svcWith("api", "h:1", map[string]string{
+		"owner": "me", "traefik.scheme": "h2c", "traefik.enable": "true", "traefik.tcp.routers.a.rule": "x",
+	}))
+	if len(problems) != 2 {
+		t.Errorf("problems: %v", problems)
+	}
+	expectProblem(t, problems, "traefik.enable", "isn't supported")
+	expectProblem(t, problems, "traefik.tcp.routers.a.rule", "isn't supported")
+	if got["routers"]["stouter-home-api"] == "" {
+		t.Errorf("not routed: %v", got)
+	}
+}
+
+func TestLabelsOfSeveralServices(t *testing.T) {
+	inst := labelInstance(t, "home")
+	prefix := func(p string) map[string]string {
+		return map[string]string{"traefik.http.middlewares.m.addprefix.prefix": p}
+	}
+
+	got, problems := build(t, inst, svcWith("a", "h:1", prefix("/x")), svcWith("b", "h:2", prefix("/x")))
+	if len(problems) > 0 || len(got["middlewares"]) != 1 {
+		t.Errorf("the same twice: %v %v", got, problems)
+	}
+
+	// The third is no more right than the first two.
+	got, problems = build(t, inst, svcWith("a", "h:1", prefix("/x")), svcWith("b", "h:2", prefix("/y")), svcWith("c", "h:3", prefix("/x")))
+	if len(got["middlewares"]) != 0 || len(got["routers"]) != 3 {
+		t.Errorf("a clash: %v", got)
+	}
+	expectProblem(t, problems, `service "b"`, `middleware "m"`, `differently by instance "home": service "a"`)
+
+	// Another service's default can't be taken over.
+	got, problems = build(t, inst, svcWith("a", "h:1", nil), svcWith("b", "h:2", map[string]string{
+		"traefik.http.routers.stouter-home-a.rule":                         "Host(`evil`)",
+		"traefik.http.services.stouter-home-a.loadbalancer.passhostheader": "false",
+	}))
+	if strings.Contains(got["routers"]["stouter-home-a"], "evil") || !strings.Contains(got["services"]["stouter-home-a"], "h:1") {
+		t.Errorf("taken over: %v", got)
+	}
+	expectProblem(t, problems, `service "b"`, `router "stouter-home-a"`)
+	expectProblem(t, problems, `service "b"`, `service "stouter-home-a"`)
+}
+
+// The same service in two instances, or two alike, share a name's servers.
+func TestLabelledServicesMerge(t *testing.T) {
+	meta := map[string]string{
+		"traefik.http.routers.api.rule":                         "Host(`api`)",
+		"traefik.http.services.api.loadbalancer.passhostheader": "true",
+	}
+	a, b := labelInstance(t, "a"), labelInstance(t, "b")
+	got, problems := parse(t, buildDynamicConfig([]instance{a, b}, map[string][]StouterService{
+		"a": {svcWith("api", "h:1", meta)}, "b": {svcWith("api", "h:2", meta), svcWith("copy", "h:1", meta)},
+	}))
+	if len(problems) > 0 || len(got["routers"]) != 1 || len(got["services"]) != 1 {
+		t.Errorf("%v %v", got, problems)
+	}
+	if !strings.Contains(got["services"]["api"], `"servers":[{"url":"http://h:1"},{"url":"http://h:2"}]`) {
+		t.Errorf("servers: %s", got["services"]["api"])
+	}
+
+	got, problems = build(t, a, svcWith("api", "h:1", meta), svcWith("other", "h:2", map[string]string{
+		"traefik.http.routers.api.rule":                         "Host(`api`)",
+		"traefik.http.services.api.loadbalancer.passhostheader": "false",
+	}))
+	if len(got["services"]) != 0 {
+		t.Errorf("a clash: %v", got)
+	}
+	expectProblem(t, problems, `service "other"`, `service "api" is defined differently`)
+}
+
+func TestAllowedLabels(t *testing.T) {
+	rule := "traefik.http.routers.api.rule"
+	middleware := "traefik.http.routers.api.middlewares"
+	for _, c := range []struct {
+		allowed     []string
+		label       string
+		wantAllowed bool
+	}{
+		{nil, rule, true},
+		{[]string{"http.routers"}, rule, true},
+		{[]string{"Traefik.HTTP.routers"}, rule, true},
+		{[]string{"http.route"}, rule, false},
+		{[]string{"http.routers.*.middlewares"}, rule, false},
+		{[]string{"http.routers.*.middlewares"}, middleware, true},
+		{[]string{"http.middlewares", "http.routers.api"}, rule, true},
+		{[]string{"none"}, rule, false},
+	} {
+		got, problems := build(t, labelInstance(t, "home", c.allowed...), svcWith("api", "h:1", map[string]string{c.label: "x"}))
+		if (len(got["routers"]) == 1) != c.wantAllowed || (len(problems) == 0) != c.wantAllowed {
+			t.Errorf("%v, %s: %v %v", c.allowed, c.label, got, problems)
+		}
+	}
+	for _, bad := range [][]string{{"tcp.routers"}, {""}, {"http..x"}, {"none", "http.routers"}} {
+		if _, err := parseAllowedLabels(bad); err == nil {
+			t.Errorf("%q allowed", bad)
+		}
+	}
+}
+
+// The API lists services in any order: that must not count as a change, but
+// any change to a label must.
+func TestHashConfigLabels(t *testing.T) {
+	inst := labelInstance(t, "home")
+	hash := func(services ...StouterService) string {
+		return hashConfig(buildDynamicConfig([]instance{inst}, map[string][]StouterService{"home": services}))
+	}
+	meta := func(average string) map[string]string {
+		return map[string]string{
+			"traefik.http.services.s.loadbalancer.passhostheader": "true",
+			"traefik.http.middlewares.m.ratelimit.average":        average,
+		}
+	}
+	a, b := svcWith("a", "h:1", meta("5")), svcWith("b", "h:2", meta("5"))
+	if hash(a, b) != hash(b, a) {
+		t.Error("the order of services changes the hash")
+	}
+	if hash(a) == hash(svcWith("a", "h:1", meta("6"))) {
+		t.Error("a middleware's change leaves the hash")
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestProblemsAreLoggedOnce(t *testing.T) {
+	polls := make(chan struct{}, 100)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]StouterService{svcWith("api", "h:1", map[string]string{"traefik.http.routers.api.rul": "x"})})
+		polls <- struct{}{}
+	}))
+	defer api.Close()
+
+	var logs syncBuffer
+	out := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(out)
+
+	p, err := New(context.Background(), &Config{PollInterval: "20ms", Instances: []InstanceConfig{{Name: "home", Endpoint: api.URL}}}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Provide(make(chan json.Marshaler, 10)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Stop() }()
+	for i := 0; i < 5; i++ {
+		select {
+		case <-polls:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no poll")
+		}
+	}
+	if n := strings.Count(logs.String(), "traefik.http.routers.api.rul"); n != 1 {
+		t.Errorf("logged %d times:\n%s", n, logs.String())
+	}
+}
