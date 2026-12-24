@@ -42,6 +42,9 @@ type InstanceConfig struct {
 	// AllowedLabels are the Traefik labels (`http.routers`, ...) that services
 	// may carry in their meta.
 	AllowedLabels []string `json:"allowedLabels,omitempty"`
+	// ExposedByDefault is whether to route services without the label
+	// traefik.enable. True if unset, for which it's a pointer.
+	ExposedByDefault *bool `json:"exposedByDefault,omitempty"`
 }
 
 // CreateConfig returns a Config populated with sensible defaults.
@@ -89,6 +92,8 @@ type DynConfig struct {
 	// What services' labels define: `routers`, `services` and `middlewares`
 	// by name, in their JSON form. Marshaled with HTTP's.
 	labelled map[string]map[string]interface{}
+	// The same for TCP, which only labels configure.
+	tcp map[string]map[string]interface{}
 	// What is wrong with the services' labels, to be logged.
 	problems []string
 }
@@ -103,6 +108,9 @@ func (d *DynConfig) MarshalJSON() ([]byte, error) {
 		m["http"] = d.mergedHTTP()
 	} else if d.HTTP != nil {
 		m["http"] = d.HTTP
+	}
+	if len(d.tcp) > 0 {
+		m["tcp"] = d.tcp
 	}
 	return json.Marshal(m)
 }
@@ -187,6 +195,7 @@ type instance struct {
 	entryPoints   []string
 	certResolver  string
 	allowedLabels [][]string // Split at the dots; none are allowed if empty.
+	hidden        bool       // Unless a service's traefik.enable says otherwise.
 }
 
 // Provider implements the Traefik provider plugin interface.
@@ -257,6 +266,7 @@ func New(_ context.Context, config *Config, name string) (*Provider, error) {
 			entryPoints:   eps,
 			certResolver:  certResolver,
 			allowedLabels: allowedLabels,
+			hidden:        ic.ExposedByDefault != nil && !*ic.ExposedByDefault,
 		}
 	}
 
@@ -413,9 +423,9 @@ func fetchServices(client *http.Client, endpoint string) ([]StouterService, erro
 func buildDynamicConfig(instances []instance, cache map[string][]StouterService) *DynConfig {
 	routers := make(map[string]*Router)
 	svcMap := make(map[string]*Service)
-	labelledRouters := newLabelledObjects("router")
-	labelledServices := newLabelledObjects("service")
-	labelledMiddlewares := newLabelledObjects("middleware")
+	tcpDefaults := make(map[string]interface{}) // Services; there are no default routers.
+	labelledHTTP := newLabelledProtocol("")
+	labelledTCP := newLabelledProtocol("TCP ")
 	var problems []string
 
 	for _, inst := range instances {
@@ -427,7 +437,16 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 			key := defaultKey(inst, svc)
 			origin := fmt.Sprintf("instance %q: service %q", inst.name, svc.Name)
 
-			labels, unknown := httpLabels(svc.Meta)
+			enabled, err := serviceEnabled(inst, svc)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
+				continue
+			}
+			if !enabled {
+				continue
+			}
+
+			labels, unknown := routingLabels(svc.Meta)
 			for _, name := range unknown {
 				problems = append(problems, fmt.Sprintf("%s: label %s isn't supported: ignored", origin, name))
 			}
@@ -454,35 +473,19 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 			if cfg.defaultService != nil {
 				svcMap[key] = cfg.defaultService
 			}
-			problems = append(problems, labelledRouters.add(origin, cfg.routers)...)
-			problems = append(problems, labelledServices.add(origin, cfg.services)...)
-			problems = append(problems, labelledMiddlewares.add(origin, cfg.middlewares)...)
+			if cfg.defaultTCPService != nil {
+				tcpDefaults[key] = cfg.defaultTCPService
+			}
+			problems = append(problems, labelledHTTP.add(origin, cfg.http)...)
+			problems = append(problems, labelledTCP.add(origin, cfg.tcp)...)
 		}
 	}
 
-	// A label can't take the place of another service's default.
-	for _, name := range sortedObjectKeys(labelledRouters.objects) {
-		if _, ok := routers[name]; ok {
-			problems = append(problems, fmt.Sprintf("%s: router %q is another service's: ignored", labelledRouters.origins[name], name))
-			delete(labelledRouters.objects, name)
-		}
-	}
-	for _, name := range sortedObjectKeys(labelledServices.objects) {
-		if _, ok := svcMap[name]; ok {
-			problems = append(problems, fmt.Sprintf("%s: service %q is another service's: ignored", labelledServices.origins[name], name))
-			delete(labelledServices.objects, name)
-		}
-	}
-
-	labelled := make(map[string]map[string]interface{})
-	if len(labelledRouters.objects) > 0 {
-		labelled["routers"] = labelledRouters.objects
-	}
-	if len(labelledServices.objects) > 0 {
-		labelled["services"] = labelledServices.objects
-	}
-	if len(labelledMiddlewares.objects) > 0 {
-		labelled["middlewares"] = labelledMiddlewares.objects
+	problems = append(problems, labelledHTTP.routers.dropTaken(func(name string) bool { return routers[name] != nil })...)
+	problems = append(problems, labelledHTTP.services.dropTaken(func(name string) bool { return svcMap[name] != nil })...)
+	problems = append(problems, labelledTCP.services.dropTaken(func(name string) bool { return tcpDefaults[name] != nil })...)
+	for name, service := range tcpDefaults {
+		labelledTCP.services.objects[name] = service
 	}
 
 	return &DynConfig{
@@ -490,7 +493,8 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 			Routers:  routers,
 			Services: svcMap,
 		},
-		labelled: labelled,
+		labelled: labelledHTTP.objects(),
+		tcp:      labelledTCP.objects(),
 		problems: problems,
 	}
 }

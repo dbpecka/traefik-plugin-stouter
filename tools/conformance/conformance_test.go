@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,8 +39,8 @@ type service struct {
 }
 
 // runPlugin has Traefik load the plugin and returns the configuration Traefik
-// gets from it for services.
-func runPlugin(t *testing.T, runtime string, services []service) *dynamic.HTTPConfiguration {
+// gets from it for services. More options are added to the plugin instance's.
+func runPlugin(t *testing.T, runtime string, services []service, more map[string]any) *dynamic.Configuration {
 	t.Helper()
 
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -69,12 +71,13 @@ func runPlugin(t *testing.T, runtime string, services []service) *dynamic.HTTPCo
 	if err != nil {
 		t.Fatal(err)
 	}
+	instance := map[string]any{
+		"name": "home", "endpoint": api.URL, "ruleTemplate": "Host(`{{ .Name }}.test`)",
+		"defaultEntryPoints": []any{"websecure"}, "certResolver": "le",
+	}
+	maps.Copy(instance, more)
 	provider, err := builder.BuildProvider("stouter", map[string]any{
-		"pollInterval": "20s",
-		"instances": []any{map[string]any{
-			"name": "home", "endpoint": api.URL, "ruleTemplate": "Host(`{{ .Name }}.test`)",
-			"defaultEntryPoints": []any{"websecure"}, "certResolver": "le",
-		}},
+		"pollInterval": "20s", "instances": []any{instance},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +94,7 @@ func runPlugin(t *testing.T, runtime string, services []service) *dynamic.HTTPCo
 	}
 	select {
 	case msg := <-messages:
-		return msg.Configuration.HTTP
+		return msg.Configuration
 	case <-time.After(30 * time.Second):
 		t.Fatal("the plugin sent no configuration")
 		return nil
@@ -202,12 +205,26 @@ func TestLabelsDecodeAsInTraefik(t *testing.T) {
 		}
 	}
 
+	tcpRouters := settings(t, reflect.TypeFor[dynamic.TCPRouter](), "traefik.tcp.routers.NAME")
+	tcpServices := settings(t, reflect.TypeFor[dynamic.TCPService](), "traefik.tcp.services.NAME")
+	tcpMiddlewares := settings(t, reflect.TypeFor[dynamic.TCPMiddleware](), "traefik.tcp.middlewares.NAME")
+	for _, c := range tcpRouters {
+		// These have no default.
+		for _, name := range []string{"rule", "entrypoints"} {
+			if key := "traefik.tcp.routers.NAME." + name; c[key] == "" {
+				c[key] = "x"
+			}
+		}
+	}
+
 	var cases []labelCase
-	for _, kind := range [][]labelCase{routers, services, middlewares} {
+	for _, kind := range [][]labelCase{routers, services, middlewares, tcpRouters, tcpServices, tcpMiddlewares} {
 		cases = append(cases, kind...)
 		cases = append(cases, both(kind, nil))
 	}
 	cases = append(cases, both(append(routers, services...), middlewares),
+		both(append(tcpRouters, tcpServices...), tcpMiddlewares),
+		both(append(append(tcpRouters, tcpServices...), tcpMiddlewares...), append(append(routers, services...), middlewares...)),
 		labelCase{ // As people write them.
 			"traefik.HTTP.Routers.NAME.Rule":                                      "Host(`a.test`) && PathPrefix(`/v1`)",
 			"traefik.http.routers.NAME.middlewares":                               "NAME,auth@file",
@@ -238,17 +255,31 @@ func TestLabelsDecodeAsInTraefik(t *testing.T) {
 
 	for _, runtime := range []string{plugins.YaegiV1, plugins.YaegiV2} {
 		t.Run(runtime, func(t *testing.T) {
-			got := runPlugin(t, runtime, stouter)
+			got := runPlugin(t, runtime, stouter, nil)
 			for i, labels := range tested {
 				name := fmt.Sprintf("c%d", i)
 				conf, err := label.DecodeConfiguration(labels)
 				if err != nil {
 					t.Fatalf("%v: Traefik: %v", labels, err)
 				}
-				want := asProvided(conf.HTTP, name, labels)
-				compare(t, labels, "router", want.Routers[name], got.Routers[name])
-				compare(t, labels, "service", want.Services[name], got.Services[name])
-				compare(t, labels, "middleware", want.Middlewares[name], got.Middlewares[name])
+				http, tcp := asProvided(conf.HTTP, name, labels), tcpAsProvided(conf.TCP, name)
+				compare(t, labels, "router", http.Routers[name], got.HTTP.Routers[name])
+				compare(t, labels, "service", http.Services[name], got.HTTP.Services[name])
+				compare(t, labels, "middleware", http.Middlewares[name], got.HTTP.Middlewares[name])
+				compare(t, labels, "TCP router", tcp.Routers[name], got.TCP.Routers[name])
+				compare(t, labels, "TCP service", tcp.Services[name], got.TCP.Services[name])
+				compare(t, labels, "TCP middleware", tcp.Middlewares[name], got.TCP.Middlewares[name])
+
+				// The defaults, `stouter-home-NAME`, are there when needed.
+				isTCP := len(tcp.Routers)+len(tcp.Services) > 0
+				isHTTP := !isTCP || len(http.Routers)+len(http.Services)+len(http.Middlewares) > 0
+				_, router := got.HTTP.Routers["stouter-home-"+name]
+				_, service := got.HTTP.Services["stouter-home-"+name]
+				_, tcpService := got.TCP.Services["stouter-home-"+name]
+				if router != (isHTTP && len(http.Routers) == 0) || service != (isHTTP && len(http.Services) == 0) ||
+					tcpService != (isTCP && len(tcp.Services) == 0) {
+					t.Errorf("labels %v: default router %v, service %v, TCP service %v", labels, router, service, tcpService)
+				}
 			}
 		})
 	}
@@ -286,6 +317,24 @@ func asProvided(http *dynamic.HTTPConfiguration, name string, labels labelCase) 
 	return http
 }
 
+func tcpAsProvided(tcp *dynamic.TCPConfiguration, name string) *dynamic.TCPConfiguration {
+	for _, s := range tcp.Services {
+		if len(s.LoadBalancer.Servers) == 0 {
+			s.LoadBalancer.Servers = []dynamic.TCPServer{{}}
+		}
+		s.LoadBalancer.Servers[0].Address = address
+	}
+	for _, r := range tcp.Routers {
+		if r.Service == "" {
+			r.Service = "stouter-home-" + name
+			if len(tcp.Services) > 0 {
+				r.Service = name
+			}
+		}
+	}
+	return tcp
+}
+
 func compare(t *testing.T, labels labelCase, kind string, want, got any) {
 	t.Helper()
 	if !reflect.DeepEqual(want, got) {
@@ -303,8 +352,8 @@ func TestWithoutLabels(t *testing.T) {
 			got := runPlugin(t, runtime, []service{
 				{Name: "plain", Address: address},
 				{Name: "grpc", Address: address, Domains: []string{"g.test", "h.test"}, Meta: map[string]string{"traefik.scheme": "h2c", "owner": "me"}},
-			})
-			b, err := json.Marshal(got)
+			}, nil)
+			b, err := json.Marshal(got.HTTP)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -314,9 +363,41 @@ func TestWithoutLabels(t *testing.T) {
 				`"services":{` +
 				`"stouter-home-grpc":{"loadBalancer":{"servers":[{"url":"h2c://` + address + `"}],"passHostHeader":null}},` +
 				`"stouter-home-plain":{"loadBalancer":{"servers":[{"url":"http://` + address + `"}],"passHostHeader":null}}}}`
+			if got.TCP != nil {
+				t.Errorf("TCP: %v", got.TCP)
+			}
 			if string(b) != want {
 				t.Errorf("got  %s\nwant %s", b, want)
 			}
 		})
+	}
+}
+
+// Options must survive Traefik's decoding of its static configuration, where
+// a flag or an environment variable gives a string.
+func TestExposedByDefault(t *testing.T) {
+	services := []service{
+		{Name: "plain", Address: address},
+		{Name: "on", Address: address, Meta: map[string]string{"traefik.enable": "true"}},
+		{Name: "off", Address: address, Meta: map[string]string{"traefik.enable": "false"}},
+	}
+	for _, runtime := range []string{plugins.YaegiV1, plugins.YaegiV2} {
+		for value, want := range map[any]string{nil: "on,plain", true: "on,plain", false: "on", "false": "on"} {
+			t.Run(fmt.Sprintf("%s %T %v", runtime, value, value), func(t *testing.T) {
+				options := map[string]any{}
+				if value != nil {
+					options["exposedByDefault"] = value
+				}
+				got := runPlugin(t, runtime, services, options)
+				var names []string
+				for name := range got.HTTP.Routers {
+					names = append(names, strings.TrimPrefix(name, "stouter-home-"))
+				}
+				slices.Sort(names)
+				if strings.Join(names, ",") != want {
+					t.Errorf("routed: %v, want %s", names, want)
+				}
+			})
+		}
 	}
 }

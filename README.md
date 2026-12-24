@@ -68,7 +68,8 @@ providers:
 | `ruleTemplate` | `` Host(`{{ .Name }}.stouter.local`) `` | Go template for the Traefik router rule. Receives a service with `Name`, `Port`, and `Address` fields. |
 | `defaultEntryPoints` | `["web"]` | Traefik entrypoints to attach to each generated router. |
 | `certResolver` | `acme` | Cert resolver name attached to each generated router's TLS config. |
-| `allowedLabels` | `[http.routers, http.services, http.middlewares]` | Which [labels](#labels) services may set. |
+| `allowedLabels` | routers, services and middlewares, of `http` and `tcp` | Which [labels](#labels) services may set. |
+| `exposedByDefault` | `true` | Whether to route services that don't have the label `traefik.enable=true`. |
 
 ### Rule template
 
@@ -95,7 +96,7 @@ If a stouter service declares its own `domains`, those take precedence over the 
 
 ## Labels
 
-A stouter service can carry Traefik's HTTP labels in its `meta`, written as for Traefik's [Docker provider](https://doc.traefik.io/traefik/reference/routing-configuration/other-providers/docker/):
+A stouter service can carry Traefik's HTTP and TCP labels in its `meta`, written as for Traefik's [Docker provider](https://doc.traefik.io/traefik/reference/routing-configuration/other-providers/docker/):
 
 ```bash
 stouter service add ... --name api \
@@ -104,9 +105,13 @@ stouter service add ... --name api \
   --meta traefik.http.middlewares.limit.ratelimit.average=50
 ```
 
-Every HTTP setting that Traefik v3.8.3 takes from labels is known. An older Traefik ignores those it doesn't have.
+Stouter can also read them from a file (`--meta @api.labels`), one a line, which saves quoting the backquotes.
 
-What the labels leave out is filled in:
+Every HTTP and TCP setting that Traefik v3.8.3 takes from labels is known. An older Traefik ignores those it doesn't have. UDP isn't supported, as stouter doesn't tunnel it.
+
+`traefik.enable=false` keeps a service off Traefik altogether. With `exposedByDefault: false`, only those with `traefik.enable=true` are on it.
+
+What the HTTP labels leave out is filled in:
 
 - **No router**: the service gets its usual one, `stouter-{instance}-{service}`. If the labels define several services, it gets none.
 - **No service**: likewise, `stouter-{instance}-{service}`.
@@ -122,6 +127,21 @@ A middleware applies only to the routers that name it. To add one to a service a
 --meta traefik.http.routers.api.middlewares=auth@file
 ```
 
+### TCP
+
+```bash
+stouter service add ... --name db --port 5432 \
+  --meta 'traefik.tcp.routers.db.rule=HostSNI(`*`)' \
+  --meta traefik.tcp.routers.db.entrypoints=postgres
+```
+
+A service with a TCP router or service gets no HTTP router, unless it has `traefik.http.*` labels too. For TCP, less is filled in:
+
+- **A router's `service`**: as for HTTP.
+- **The server's address**: always stouter's, so `loadbalancer.server.port` is refused.
+- **A router's `rule` and `entrypoints`** must be given. On an entrypoint that serves HTTP, ``HostSNI(`*`)`` would take over all its connections, so there is no default.
+- **A router's `tls`**: off unless labels set it. The instance's `certResolver` isn't used: give `tls.certresolver`, or `tls.passthrough=true`.
+
 ### Names
 
 Routers, services and middlewares have the names the labels give them, shared by all services and instances. A service can so use a middleware that another defines. From other providers, they are `NAME@plugin-stouter`, if the plugin is named `stouter`.
@@ -132,11 +152,11 @@ If two services define the same name differently, neither definition is used. If
 
 **A service with a label that is misspelt, invalid or not allowed is not routed at all** until it is fixed, as with Traefik's Docker provider. To route it without that label could expose it, for example without its authentication. Other services aren't affected. The reason is in Traefik's log.
 
-Other `traefik.*` labels, such as `traefik.enable` and `traefik.tcp.*`, aren't supported yet: they are logged and ignored.
+Other `traefik.*` labels, such as `traefik.udp.*`, aren't supported: they are logged and ignored.
 
 ### Security
 
-With labels, whoever can change stouter's configuration can route any hostname on this Traefik. `allowedLabels` limits that. Each entry allows a label and all under it, and `*` stands for any one name:
+With labels, whoever can change stouter's configuration can route any hostname, and take over any entrypoint, on this Traefik. `allowedLabels` limits that. Each entry allows a label and all under it, and `*` stands for any one name:
 
 ```yaml
 allowedLabels:
@@ -147,7 +167,7 @@ allowedLabels:
 
 Don't put secrets, such as `basicauth.users`, in labels: stouter shares `meta` with all its nodes. Define such middlewares in Traefik's file provider and refer to them as `NAME@file`.
 
-If a service runs on several nodes, give each instance the same labels, as stouter passes on only one instance's.
+If a service runs on several nodes, give each instance the same labels, as stouter passes on only one instance's. `stouter check` warns if they differ.
 
 ## How it works
 

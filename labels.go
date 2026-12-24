@@ -18,10 +18,14 @@ import (
 // Traefik's types (see schema_gen.go). tools/conformance checks one against
 // the other.
 
-const (
-	labelRoot = "traefik"
-	labelHTTP = "traefik.http"
-)
+const labelRoot = "traefik"
+
+// labelProtocols are the parts of Traefik's configuration that labels can
+// set, and the schemaType of each. Not UDP, which stouter doesn't tunnel.
+var labelProtocols = map[string]string{
+	"http": "dynamic.HTTPConfiguration",
+	"tcp":  "dynamic.TCPConfiguration",
+}
 
 // schemaType is a Traefik configuration struct.
 type schemaType struct {
@@ -61,43 +65,48 @@ type labelNode struct {
 	children []*labelNode
 }
 
-// isHTTPLabel tells whether a meta key is an HTTP label.
-func isHTTPLabel(key string) bool {
-	lower := strings.ToLower(key)
-	return lower == labelHTTP || strings.HasPrefix(lower, labelHTTP+".")
+// isRoutingLabel tells whether a meta key is an HTTP or TCP label.
+func isRoutingLabel(key string) bool {
+	parts := strings.Split(strings.ToLower(key), ".")
+	return len(parts) > 1 && parts[0] == labelRoot && labelProtocols[parts[1]] != ""
 }
 
-// decodeHTTPLabels decodes labels, all of them HTTP ones, into Traefik's HTTP
+// decodeLabels decodes labels, all of them HTTP or TCP ones, into Traefik's
 // configuration, as the object its JSON form is. In it, a struct that a label
 // turned off (tls=false) is nil.
-func decodeHTTPLabels(labels map[string]string) (map[string]interface{}, error) {
+func decodeLabels(labels map[string]string) (map[string]interface{}, error) {
 	keys := make([]string, 0, len(labels))
 	for key := range labels {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 
-	root := &labelNode{label: labelHTTP, name: "http"}
+	root := &labelNode{label: labelRoot, name: labelRoot}
 	for _, key := range keys {
 		parts, err := splitLabel(key)
 		if err != nil {
 			return nil, err
 		}
 		node := root
-		for i := 2; i < len(parts); i++ {
+		for i := 1; i < len(parts); i++ {
 			node = node.child(parts[i])
 		}
 		node.value = labels[key]
 	}
-	if len(root.children) == 0 {
-		return nil, fmt.Errorf("label %s: needs settings under it", root.label)
-	}
 
-	http := make(map[string]interface{})
-	if err := decodeStruct(root, "dynamic.HTTPConfiguration", http); err != nil {
-		return nil, err
+	conf := make(map[string]interface{})
+	for _, node := range root.children {
+		if len(node.children) == 0 {
+			return nil, needsChildren(node)
+		}
+		protocol := strings.ToLower(node.name)
+		obj := make(map[string]interface{})
+		if err := decodeStruct(node, labelProtocols[protocol], obj); err != nil {
+			return nil, err
+		}
+		conf[protocol] = obj
 	}
-	return http, nil
+	return conf, nil
 }
 
 // splitLabel splits a label's name at its dots, and list indexes from what

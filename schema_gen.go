@@ -2,8 +2,8 @@
 
 package traefik_plugin_stouter
 
-// labelSchemaJSON describes every HTTP setting labels can reach: a JSON
-// object of schemaTypes, keyed by Traefik's name for the type.
+// labelSchemaJSON describes every HTTP and TCP setting labels can reach: a
+// JSON object of schemaTypes, keyed by Traefik's name for the type.
 const labelSchemaJSON = `{
   "dynamic.AddPrefix": {
     "fields": [
@@ -256,6 +256,12 @@ const labelSchemaJSON = `{
       {"json":"maxFailedAttempts","kind":"int"}
     ]
   },
+  "dynamic.ProxyProtocol": {
+    "defaults": {"version":2},
+    "fields": [
+      {"json":"version","kind":"int"}
+    ]
+  },
   "dynamic.RateLimit": {
     "defaults": {"period":"1s","burst":1},
     "fields": [
@@ -353,6 +359,14 @@ const labelSchemaJSON = `{
       {"json":"writeTimeout","kind":"duration"}
     ]
   },
+  "dynamic.RouterTCPTLSConfig": {
+    "fields": [
+      {"json":"passthrough","kind":"bool"},
+      {"json":"options","kind":"string"},
+      {"json":"certResolver","kind":"string"},
+      {"json":"domains","kind":"structList","type":"types.Domain"}
+    ]
+  },
   "dynamic.RouterTLSConfig": {
     "fields": [
       {"json":"options","kind":"string"},
@@ -426,6 +440,77 @@ const labelSchemaJSON = `{
   "dynamic.StripPrefixRegex": {
     "fields": [
       {"json":"regex","kind":"stringList"}
+    ]
+  },
+  "dynamic.TCPConfiguration": {
+    "fields": [
+      {"json":"routers","kind":"structMap","type":"dynamic.TCPRouter"},
+      {"json":"services","kind":"structMap","type":"dynamic.TCPService"},
+      {"json":"middlewares","kind":"structMap","type":"dynamic.TCPMiddleware"}
+    ]
+  },
+  "dynamic.TCPIPAllowList": {
+    "fields": [
+      {"json":"sourceRange","kind":"stringList"}
+    ]
+  },
+  "dynamic.TCPIPWhiteList": {
+    "fields": [
+      {"json":"sourceRange","kind":"stringList"}
+    ]
+  },
+  "dynamic.TCPInFlightConn": {
+    "fields": [
+      {"json":"amount","kind":"int"}
+    ]
+  },
+  "dynamic.TCPMiddleware": {
+    "fields": [
+      {"json":"inFlightConn","kind":"struct","type":"dynamic.TCPInFlightConn"},
+      {"json":"ipWhiteList","kind":"struct","type":"dynamic.TCPIPWhiteList"},
+      {"json":"ipAllowList","kind":"struct","type":"dynamic.TCPIPAllowList"}
+    ]
+  },
+  "dynamic.TCPRouter": {
+    "fields": [
+      {"json":"entryPoints","kind":"stringList"},
+      {"json":"middlewares","kind":"stringList"},
+      {"json":"service","kind":"string"},
+      {"json":"rule","kind":"string"},
+      {"json":"ruleSyntax","kind":"string"},
+      {"json":"priority","kind":"int"},
+      {"json":"tls","kind":"struct","type":"dynamic.RouterTCPTLSConfig","allowEmpty":true}
+    ]
+  },
+  "dynamic.TCPServer": {
+    "fields": [
+      {"json":"port","kind":"string"},
+      {"json":"tls","kind":"bool"}
+    ]
+  },
+  "dynamic.TCPServerHealthCheck": {
+    "defaults": {"interval":"30s","timeout":"5s"},
+    "fields": [
+      {"json":"port","kind":"int"},
+      {"json":"send","kind":"string"},
+      {"json":"expect","kind":"string"},
+      {"json":"interval","kind":"duration"},
+      {"json":"unhealthyInterval","kind":"duration"},
+      {"json":"timeout","kind":"duration"}
+    ]
+  },
+  "dynamic.TCPServersLoadBalancer": {
+    "fields": [
+      {"json":"servers","name":"server","kind":"structListOfOne","type":"dynamic.TCPServer"},
+      {"json":"serversTransport","kind":"string"},
+      {"json":"proxyProtocol","kind":"struct","type":"dynamic.ProxyProtocol","allowEmpty":true},
+      {"json":"terminationDelay","kind":"int"},
+      {"json":"healthCheck","kind":"struct","type":"dynamic.TCPServerHealthCheck","allowEmpty":true}
+    ]
+  },
+  "dynamic.TCPService": {
+    "fields": [
+      {"json":"loadBalancer","kind":"struct","type":"dynamic.TCPServersLoadBalancer"}
     ]
   },
   "dynamic.TLSClientCertificateInfo": {
