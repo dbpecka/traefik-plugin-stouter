@@ -21,10 +21,10 @@ const labelSchemaJSON = `{
   },
   "dynamic.Buffering": {
     "fields": [
-      {"json":"maxRequestBodyBytes","kind":"int"},
-      {"json":"memRequestBodyBytes","kind":"int"},
-      {"json":"maxResponseBodyBytes","kind":"int"},
-      {"json":"memResponseBodyBytes","kind":"int"},
+      {"json":"maxRequestBodyBytes","kind":"int64"},
+      {"json":"memRequestBodyBytes","kind":"int64"},
+      {"json":"maxResponseBodyBytes","kind":"int64"},
+      {"json":"memResponseBodyBytes","kind":"int64"},
       {"json":"retryExpression","kind":"string"},
       {"json":"disableRequestBuffer","kind":"bool"},
       {"json":"disableResponseBuffer","kind":"bool"}
@@ -119,11 +119,11 @@ const labelSchemaJSON = `{
       {"json":"authResponseHeaders","kind":"stringList"},
       {"json":"authResponseHeadersRegex","kind":"string"},
       {"json":"authRequestHeaders","kind":"stringList"},
-      {"json":"maxResponseBodySize","kind":"int"},
+      {"json":"maxResponseBodySize","kind":"int64"},
       {"json":"addAuthCookiesToResponse","kind":"stringList"},
       {"json":"headerField","kind":"string"},
       {"json":"forwardBody","kind":"bool"},
-      {"json":"maxBodySize","kind":"int"},
+      {"json":"maxBodySize","kind":"int64"},
       {"json":"preserveLocationHeader","kind":"bool"},
       {"json":"preserveRequestMethod","kind":"bool"},
       {"json":"authSigninURL","kind":"string"}
@@ -152,12 +152,12 @@ const labelSchemaJSON = `{
       {"json":"accessControlAllowOriginList","kind":"stringList"},
       {"json":"accessControlAllowOriginListRegex","kind":"stringList"},
       {"json":"accessControlExposeHeaders","kind":"stringList"},
-      {"json":"accessControlMaxAge","kind":"int"},
+      {"json":"accessControlMaxAge","kind":"int64"},
       {"json":"addVaryHeader","kind":"bool"},
       {"json":"allowedHosts","kind":"stringList"},
       {"json":"hostsProxyHeaders","kind":"stringList"},
       {"json":"sslProxyHeaders","kind":"stringMap"},
-      {"json":"stsSeconds","kind":"int"},
+      {"json":"stsSeconds","kind":"int64"},
       {"json":"stsIncludeSubdomains","kind":"bool"},
       {"json":"stsPreload","kind":"bool"},
       {"json":"forceSTSHeader","kind":"bool"},
@@ -201,7 +201,7 @@ const labelSchemaJSON = `{
   },
   "dynamic.InFlightReq": {
     "fields": [
-      {"json":"amount","kind":"int"},
+      {"json":"amount","kind":"int64"},
       {"json":"sourceCriterion","kind":"struct","type":"dynamic.SourceCriterion"}
     ]
   },
@@ -265,9 +265,9 @@ const labelSchemaJSON = `{
   "dynamic.RateLimit": {
     "defaults": {"period":"1s","burst":1},
     "fields": [
-      {"json":"average","kind":"int"},
+      {"json":"average","kind":"int64"},
       {"json":"period","kind":"duration"},
-      {"json":"burst","kind":"int"},
+      {"json":"burst","kind":"int64"},
       {"json":"sourceCriterion","kind":"struct","type":"dynamic.SourceCriterion"},
       {"json":"redis","kind":"struct","type":"dynamic.Redis"}
     ]
@@ -325,7 +325,7 @@ const labelSchemaJSON = `{
       {"json":"attempts","kind":"int"},
       {"json":"timeout","kind":"duration"},
       {"json":"initialInterval","kind":"duration"},
-      {"json":"maxRequestBodyBytes","kind":"int"},
+      {"json":"maxRequestBodyBytes","kind":"int64"},
       {"json":"status","kind":"stringList"},
       {"json":"disableRetryOnNetworkError","kind":"bool"},
       {"json":"retryNonIdempotentMethod","kind":"bool"}
@@ -461,7 +461,7 @@ const labelSchemaJSON = `{
   },
   "dynamic.TCPInFlightConn": {
     "fields": [
-      {"json":"amount","kind":"int"}
+      {"json":"amount","kind":"int64"}
     ]
   },
   "dynamic.TCPMiddleware": {
@@ -560,7 +560,7 @@ const labelSchemaJSON = `{
       {"json":"timeout","kind":"duration"},
       {"json":"rejectOnRecordError","kind":"bool"},
       {"json":"recordBody","kind":"bool"},
-      {"json":"maxRecordBodySize","kind":"int"}
+      {"json":"maxRecordBodySize","kind":"int64"}
     ]
   },
   "dynamic.TapResponse": {
@@ -571,7 +571,7 @@ const labelSchemaJSON = `{
       {"json":"timeout","kind":"duration"},
       {"json":"rejectOnRecordError","kind":"bool"},
       {"json":"recordBody","kind":"bool"},
-      {"json":"maxRecordBodySize","kind":"int"},
+      {"json":"maxRecordBodySize","kind":"int64"},
       {"json":"requestHeaders","kind":"stringList"}
     ]
   },

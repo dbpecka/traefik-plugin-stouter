@@ -49,6 +49,12 @@ func parseAllowedLabels(patterns []string) ([][]string, error) {
 // labelAllowed tells whether label is one of the allowed ones, or under one.
 func labelAllowed(allowed [][]string, label string) bool {
 	parts := strings.Split(strings.ToLower(label), ".")[1:]
+	for i, part := range parts {
+		// domains[0] is under domains.
+		if open := strings.Index(part, "["); open > 0 {
+			parts[i] = part[:open]
+		}
+	}
 	for _, pattern := range allowed {
 		if len(pattern) > len(parts) {
 			continue
@@ -88,19 +94,29 @@ func serviceEnabled(inst instance, svc StouterService) (bool, error) {
 }
 
 // routingLabels returns the service's HTTP and TCP labels, and the names of
-// those under `traefik.` that the plugin doesn't know.
-func routingLabels(meta map[string]string) (map[string]string, []string) {
+// those under `traefik.` that the plugin doesn't know. One that must have been
+// meant for it (traefik.https.routers..., traefik.enabled) is an error, as for
+// Traefik's Docker provider.
+func routingLabels(meta map[string]string) (map[string]string, []string, error) {
 	labels := make(map[string]string)
 	var unknown []string
-	for key, value := range meta {
+	for _, key := range sortedKeys(meta) {
+		lower := strings.ToLower(strings.TrimSpace(key))
 		if isRoutingLabel(key) {
-			labels[key] = value
-		} else if key != metaSchemeKey && !strings.EqualFold(key, enableKey) && strings.HasPrefix(strings.ToLower(key), labelRoot+".") {
-			unknown = append(unknown, key)
+			labels[key] = meta[key]
+			continue
 		}
+		if key == metaSchemeKey || strings.EqualFold(key, enableKey) || !strings.HasPrefix(lower, labelRoot+".") {
+			continue
+		}
+		for _, known := range []string{enableKey, labelRoot + ".http", labelRoot + ".tcp"} {
+			if strings.HasPrefix(lower, known) {
+				return nil, nil, fmt.Errorf("label %q: no such label: is it misspelt?", key)
+			}
+		}
+		unknown = append(unknown, key)
 	}
-	sort.Strings(unknown)
-	return labels, unknown
+	return labels, unknown, nil
 }
 
 // protocolConfig is what a service's labels define for HTTP or for TCP.
@@ -139,12 +155,14 @@ func buildLabelled(inst instance, svc StouterService, labels map[string]string) 
 			return nil, fmt.Errorf("label %s: not in this instance's allowedLabels", key)
 		}
 	}
+	// As in names from labels (see decodeField): this one is part of the
+	// defaults' names.
+	if strings.Contains(svc.Name, "@") {
+		return nil, fmt.Errorf("a service with labels can't have an @ in its name")
+	}
 	conf, err := decodeLabels(labels)
 	if err != nil {
 		return nil, err
-	}
-	if at := internalReference(conf, labelRoot); at != "" {
-		return nil, fmt.Errorf("label %s refers to Traefik's own `@internal` services, which labels may not", at)
 	}
 
 	cfg := &labelledConfig{
@@ -169,11 +187,15 @@ func buildLabelled(inst instance, svc StouterService, labels map[string]string) 
 func completeHTTP(cfg *labelledConfig, inst instance, svc StouterService) error {
 	serviceName := defaultKey(inst, svc)
 	if len(cfg.http.services) == 0 {
-		cfg.defaultService = defaultService(svc)
+		service, err := defaultService(svc)
+		if err != nil {
+			return err
+		}
+		cfg.defaultService = service
 	}
-	for name, v := range cfg.http.services {
+	for _, name := range sortedObjectKeys(cfg.http.services) {
 		serviceName = name
-		service, _ := v.(map[string]interface{})
+		service, _ := cfg.http.services[name].(map[string]interface{})
 		if err := setHTTPServer(service, svc); err != nil {
 			return fmt.Errorf("service %q in labels: %v", name, err)
 		}
@@ -228,9 +250,9 @@ func completeTCP(cfg *labelledConfig, inst instance, svc StouterService) error {
 			},
 		}
 	}
-	for name, v := range cfg.tcp.services {
+	for _, name := range sortedObjectKeys(cfg.tcp.services) {
 		serviceName = name
-		service, _ := v.(map[string]interface{})
+		service, _ := cfg.tcp.services[name].(map[string]interface{})
 		server, err := firstServer(service)
 		if err != nil {
 			return fmt.Errorf("TCP service %q in labels: %v", name, err)
@@ -299,45 +321,12 @@ func setHTTPServer(service map[string]interface{}, svc StouterService) error {
 	}
 	scheme, _ := server["scheme"].(string)
 	delete(server, "scheme")
-	server["url"] = serverURL(svc, scheme)
+	url, err := serverURL(svc, scheme)
+	if err != nil {
+		return err
+	}
+	server["url"] = url
 	return nil
-}
-
-// internalReference returns where v refers to one of Traefik's own services
-// or middlewares (api@internal), if it does. Rules and the like may hold the
-// text; only what names another object counts.
-func internalReference(v interface{}, path string) string {
-	obj, ok := v.(map[string]interface{})
-	if !ok {
-		return ""
-	}
-	for _, key := range sortedObjectKeys(obj) {
-		at := path + "." + key
-		switch key {
-		case "plugin":
-			continue
-		case "service", "serversTransport":
-			if s, ok := obj[key].(string); ok && isInternal(s) {
-				return at
-			}
-		case "middlewares":
-			if list, ok := obj[key].([]string); ok {
-				for _, s := range list {
-					if isInternal(s) {
-						return at
-					}
-				}
-			}
-		}
-		if found := internalReference(obj[key], at); found != "" {
-			return found
-		}
-	}
-	return ""
-}
-
-func isInternal(name string) bool {
-	return strings.Contains(strings.ToLower(name), "@internal")
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +393,44 @@ func (l *labelledObjects) dropTaken(isDefault func(name string) bool) []string {
 	return problems
 }
 
+// instanceRouters are the routers that the labels of one instance's services
+// define.
+type instanceRouters struct {
+	instance string
+	routers  *labelledObjects
+}
+
+// addRouters adds the routers of all instances. A service seen by several
+// instances has the same labels in each, but what they leave out (the
+// service, the rule...) is each instance's own. Such routers are all kept, as
+// NAME-INSTANCE: nothing refers to a router by its name.
+func (l *labelledObjects) addRouters(instances []instanceRouters) []string {
+	first := make(map[string]interface{})
+	differ := make(map[string]bool)
+	for _, inst := range instances {
+		for name, router := range inst.routers.objects {
+			if other, ok := first[name]; !ok {
+				first[name] = router
+			} else if !sameJSON(other, router) {
+				differ[name] = true
+			}
+		}
+	}
+
+	var problems []string
+	for _, inst := range instances {
+		for _, name := range sortedObjectKeys(inst.routers.objects) {
+			unique := name
+			if differ[name] {
+				unique = name + "-" + inst.instance
+			}
+			router := map[string]interface{}{unique: inst.routers.objects[name]}
+			problems = append(problems, l.add(inst.routers.origins[name], router)...)
+		}
+	}
+	return problems
+}
+
 // labelledProtocol collects what labels define for HTTP or for TCP.
 type labelledProtocol struct {
 	routers, services, middlewares *labelledObjects
@@ -417,25 +444,20 @@ func newLabelledProtocol(kindPrefix string) *labelledProtocol {
 	}
 }
 
+// add adds what one service's labels define, but for the routers (see
+// addRouters).
 func (l *labelledProtocol) add(origin string, cfg protocolConfig) []string {
-	problems := l.routers.add(origin, cfg.routers)
-	problems = append(problems, l.services.add(origin, cfg.services)...)
+	problems := l.services.add(origin, cfg.services)
 	return append(problems, l.middlewares.add(origin, cfg.middlewares)...)
 }
 
-// objects returns all of them by kind, leaving out the kinds there are none of.
+// objects returns all of them by kind.
 func (l *labelledProtocol) objects() map[string]map[string]interface{} {
-	out := make(map[string]map[string]interface{})
-	if len(l.routers.objects) > 0 {
-		out["routers"] = l.routers.objects
+	return map[string]map[string]interface{}{
+		"routers":     l.routers.objects,
+		"services":    l.services.objects,
+		"middlewares": l.middlewares.objects,
 	}
-	if len(l.services.objects) > 0 {
-		out["services"] = l.services.objects
-	}
-	if len(l.middlewares.objects) > 0 {
-		out["middlewares"] = l.middlewares.objects
-	}
-	return out
 }
 
 // mergeServers adds b's servers to a, if they are otherwise the same.

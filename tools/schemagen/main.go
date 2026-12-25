@@ -211,7 +211,7 @@ func scalar(t reflect.Type) (string, error) {
 		if t.PkgPath() != "" {
 			break
 		}
-		return "int", nil
+		return t.Kind().String(), nil
 	}
 	return "", fmt.Errorf("unsupported type %s", t)
 }

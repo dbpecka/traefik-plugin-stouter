@@ -175,11 +175,19 @@ func decodeStruct(node *labelNode, typeName string, obj map[string]interface{}) 
 func decodeField(node *labelNode, field schemaField, obj map[string]interface{}) error {
 	switch field.Kind {
 	case "struct":
-		if field.AllowEmpty && node.value != "" && !strings.EqualFold(node.value, "true") {
-			if _, ok := obj[field.JSON]; !ok {
-				obj[field.JSON] = nil
+		if field.AllowEmpty && node.value != "" {
+			// Traefik takes all but `true` for off. Here `tls=yes` would then
+			// turn off the TLS that a router has by default.
+			on, err := strconv.ParseBool(node.value)
+			if err != nil {
+				return fmt.Errorf("label %s: %q isn't true or false", node.label, node.value)
 			}
-			return nil
+			if !on {
+				if _, ok := obj[field.JSON]; !ok {
+					obj[field.JSON] = nil
+				}
+				return nil
+			}
 		}
 		if len(node.children) == 0 && !field.AllowEmpty {
 			return needsChildren(node)
@@ -200,6 +208,11 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 		for _, child := range node.children {
 			if len(child.children) == 0 {
 				return needsChildren(child)
+			}
+			// Traefik reads what follows an @ as the provider, and looks up
+			// what a router x@internal refers to among its own services.
+			if strings.Contains(child.name, "@") {
+				return fmt.Errorf("label %s: a name can't have an @", child.label)
 			}
 			sub := newStruct(field.Type)
 			if err := decodeStruct(child, field.Type, sub); err != nil {
@@ -293,6 +306,9 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 		values := strings.Split(node.value, ",")
 		for i := range values {
 			values[i] = strings.TrimSpace(values[i])
+			if err := checkReference(node, field, values[i]); err != nil {
+				return err
+			}
 		}
 		obj[field.JSON] = values
 		return nil
@@ -302,7 +318,22 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 	if err != nil {
 		return err
 	}
+	if err := checkReference(node, field, node.value); err != nil {
+		return err
+	}
 	obj[field.JSON] = v
+	return nil
+}
+
+// checkReference refuses a field that names one of Traefik's own services or
+// the like (api@internal).
+func checkReference(node *labelNode, field schemaField, value string) error {
+	switch field.JSON {
+	case "service", "middlewares", "serversTransport":
+		if strings.Contains(strings.ToLower(value), "@internal") {
+			return fmt.Errorf("label %s: %s is Traefik's own, which labels can't refer to", node.label, value)
+		}
+	}
 	return nil
 }
 
@@ -319,10 +350,16 @@ func decodeScalar(node *labelNode, kind string) (interface{}, error) {
 			return nil, fmt.Errorf("label %s: %q isn't true or false", node.label, node.value)
 		}
 		return v, nil
-	case "int":
-		v, err := strconv.ParseInt(node.value, 10, 64)
+	case "int", "int64":
+		// Traefik refuses the whole configuration for one number too big for
+		// its int, which on some platforms has 32 bits.
+		bits := 0 // Those of int.
+		if kind == "int64" {
+			bits = 64
+		}
+		v, err := strconv.ParseInt(node.value, 10, bits)
 		if err != nil {
-			return nil, fmt.Errorf("label %s: %q isn't a whole number", node.label, node.value)
+			return nil, fmt.Errorf("label %s: %q isn't a whole number, or is too big", node.label, node.value)
 		}
 		return v, nil
 	case "duration":

@@ -92,7 +92,7 @@ type DynConfig struct {
 	// What services' labels define: `routers`, `services` and `middlewares`
 	// by name, in their JSON form. Marshaled with HTTP's.
 	labelled map[string]map[string]interface{}
-	// The same for TCP, which only labels configure.
+	// The same for TCP, which only labels configure. Nil if there is none.
 	tcp map[string]map[string]interface{}
 	// What is wrong with the services' labels, to be logged.
 	problems []string
@@ -104,10 +104,8 @@ type DynConfig struct {
 // so we build a plain map instead.
 func (d *DynConfig) MarshalJSON() ([]byte, error) {
 	m := make(map[string]interface{}, 1)
-	if len(d.labelled) > 0 {
+	if d.HTTP != nil {
 		m["http"] = d.mergedHTTP()
-	} else if d.HTTP != nil {
-		m["http"] = d.HTTP
 	}
 	if len(d.tcp) > 0 {
 		m["tcp"] = d.tcp
@@ -115,26 +113,22 @@ func (d *DynConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m)
 }
 
-// mergedHTTP is HTTP and what labels define, as one JSON object.
+// mergedHTTP is HTTP and what labels define, as one JSON object. It has every
+// kind, even if there are none: Traefik ignores a configuration without any,
+// and would keep routing the last service to go.
 func (d *DynConfig) mergedHTTP() map[string]map[string]interface{} {
-	http := make(map[string]map[string]interface{})
+	http := map[string]map[string]interface{}{
+		"routers":     make(map[string]interface{}),
+		"services":    make(map[string]interface{}),
+		"middlewares": make(map[string]interface{}),
+	}
 	for kind, objects := range d.labelled {
-		http[kind] = make(map[string]interface{})
 		for name, obj := range objects {
 			http[kind][name] = obj
 		}
 	}
-	if d.HTTP == nil {
-		return http
-	}
-	if len(d.HTTP.Routers) > 0 && http["routers"] == nil {
-		http["routers"] = make(map[string]interface{})
-	}
 	for name, router := range d.HTTP.Routers {
 		http["routers"][name] = router
-	}
-	if len(d.HTTP.Services) > 0 && http["services"] == nil {
-		http["services"] = make(map[string]interface{})
 	}
 	for name, service := range d.HTTP.Services {
 		http["services"][name] = service
@@ -426,12 +420,18 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 	tcpDefaults := make(map[string]interface{}) // Services; there are no default routers.
 	labelledHTTP := newLabelledProtocol("")
 	labelledTCP := newLabelledProtocol("TCP ")
+	var httpRouters, tcpRouters []instanceRouters
 	var problems []string
 
 	for _, inst := range instances {
 		// In a fixed order, as the API's isn't, for merging labels' objects.
 		services := append([]StouterService(nil), cache[inst.name]...)
 		sort.Slice(services, func(i, j int) bool { return services[i].Name < services[j].Name })
+
+		http := newLabelledObjects("router")
+		tcp := newLabelledObjects("TCP router")
+		httpRouters = append(httpRouters, instanceRouters{inst.name, http})
+		tcpRouters = append(tcpRouters, instanceRouters{inst.name, tcp})
 
 		for _, svc := range services {
 			key := defaultKey(inst, svc)
@@ -446,7 +446,11 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 				continue
 			}
 
-			labels, unknown := routingLabels(svc.Meta)
+			labels, unknown, err := routingLabels(svc.Meta)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
+				continue
+			}
 			for _, name := range unknown {
 				problems = append(problems, fmt.Sprintf("%s: label %s isn't supported: ignored", origin, name))
 			}
@@ -454,11 +458,16 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 			if len(labels) == 0 {
 				router, err := defaultRouter(inst, svc)
 				if err != nil {
-					problems = append(problems, fmt.Sprintf("%s: %v", origin, err))
+					problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
+					continue
+				}
+				service, err := defaultService(svc)
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
 					continue
 				}
 				routers[key] = router
-				svcMap[key] = defaultService(svc)
+				svcMap[key] = service
 				continue
 			}
 
@@ -476,11 +485,15 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 			if cfg.defaultTCPService != nil {
 				tcpDefaults[key] = cfg.defaultTCPService
 			}
+			problems = append(problems, http.add(origin, cfg.http.routers)...)
+			problems = append(problems, tcp.add(origin, cfg.tcp.routers)...)
 			problems = append(problems, labelledHTTP.add(origin, cfg.http)...)
 			problems = append(problems, labelledTCP.add(origin, cfg.tcp)...)
 		}
 	}
 
+	problems = append(problems, labelledHTTP.routers.addRouters(httpRouters)...)
+	problems = append(problems, labelledTCP.routers.addRouters(tcpRouters)...)
 	problems = append(problems, labelledHTTP.routers.dropTaken(func(name string) bool { return routers[name] != nil })...)
 	problems = append(problems, labelledHTTP.services.dropTaken(func(name string) bool { return svcMap[name] != nil })...)
 	problems = append(problems, labelledTCP.services.dropTaken(func(name string) bool { return tcpDefaults[name] != nil })...)
@@ -488,15 +501,19 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 		labelledTCP.services.objects[name] = service
 	}
 
-	return &DynConfig{
+	cfg := &DynConfig{
 		HTTP: &HTTPConfig{
 			Routers:  routers,
 			Services: svcMap,
 		},
 		labelled: labelledHTTP.objects(),
-		tcp:      labelledTCP.objects(),
 		problems: problems,
 	}
+	tcp := labelledTCP.objects()
+	if len(tcp["routers"]) > 0 || len(tcp["services"]) > 0 || len(tcp["middlewares"]) > 0 {
+		cfg.tcp = tcp
+	}
+	return cfg
 }
 
 // defaultKey names the router and the service of one that no labels name.
@@ -548,24 +565,29 @@ func defaultRouter(inst instance, svc StouterService) (*Router, error) {
 	}, nil
 }
 
-func defaultService(svc StouterService) *Service {
-	return &Service{
-		LoadBalancer: &LoadBalancer{
-			Servers: []Server{{URL: serverURL(svc, "")}},
-		},
+func defaultService(svc StouterService) (*Service, error) {
+	url, err := serverURL(svc, "")
+	if err != nil {
+		return nil, err
 	}
+	return &Service{LoadBalancer: &LoadBalancer{Servers: []Server{{URL: url}}}}, nil
 }
 
 // serverURL is where stouter proxies svc. Its scheme is the one given, or
-// else its meta's, or else http.
-func serverURL(svc StouterService, scheme string) string {
+// else its meta's, or else http. It must be one Traefik knows: anything else
+// could make the URL that of another server.
+func serverURL(svc StouterService, scheme string) (string, error) {
 	if scheme == "" {
 		scheme = svc.Meta[metaSchemeKey]
 	}
 	if scheme == "" {
 		scheme = "http"
 	}
-	return fmt.Sprintf("%s://%s", scheme, svc.Address)
+	switch strings.ToLower(scheme) {
+	case "http", "https", "h2c":
+		return fmt.Sprintf("%s://%s", strings.ToLower(scheme), svc.Address), nil
+	}
+	return "", fmt.Errorf("the scheme %q isn't http, https or h2c", scheme)
 }
 
 // hashConfig returns a deterministic form of the config (JSON sorts maps by

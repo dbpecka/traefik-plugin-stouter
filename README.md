@@ -68,7 +68,7 @@ providers:
 | `ruleTemplate` | `` Host(`{{ .Name }}.stouter.local`) `` | Go template for the Traefik router rule. Receives a service with `Name`, `Port`, and `Address` fields. |
 | `defaultEntryPoints` | `["web"]` | Traefik entrypoints to attach to each generated router. |
 | `certResolver` | `acme` | Cert resolver name attached to each generated router's TLS config. |
-| `allowedLabels` | routers, services and middlewares, of `http` and `tcp` | Which [labels](#labels) services may set. |
+| `allowedLabels` | routers, services and middlewares, of `http` and `tcp` | Which [labels](#labels) services may set. Empty means the default: for none, use `[none]`. |
 | `exposedByDefault` | `true` | Whether to route services that don't have the label `traefik.enable=true`. |
 
 ### Rule template
@@ -119,7 +119,7 @@ What the HTTP labels leave out is filled in:
 - **A router's `service`**: the one the labels define. If they define several, it must be given.
 - **A router's `entrypoints`**: `defaultEntryPoints`.
 - **A router's `tls`**: the instance's `certResolver`. Any `tls` label replaces that, so give `tls.certresolver` too if you set, say, `tls.options`. `tls=false` makes a plain HTTP router, such as for a redirect.
-- **The server's address**: always stouter's, so `loadbalancer.server.port` and `.url` are refused. `loadbalancer.server.scheme` works, and `traefik.scheme` is short for it.
+- **The server's address**: always stouter's, so `loadbalancer.server.port` and `.url` are refused. `loadbalancer.server.scheme` works (`http`, `https` or `h2c`), and `traefik.scheme` is short for it.
 
 A middleware applies only to the routers that name it. To add one to a service and keep its usual rule, name a router and leave out the rule:
 
@@ -146,13 +146,17 @@ A service with a TCP router or service gets no HTTP router, unless it has `traef
 
 Routers, services and middlewares have the names the labels give them, shared by all services and instances. A service can so use a middleware that another defines. From other providers, they are `NAME@plugin-stouter`, if the plugin is named `stouter`.
 
-If two services define the same name differently, neither definition is used. If they define it the same, it is used once. Services that differ only in their address are merged into one, balanced between the addresses.
+If two services define the same name differently, neither definition is used. If they define it the same, it is used once. Services that differ only in their address are merged into one, balanced between the addresses. Names can't have an `@`.
+
+The exception is a router that two *instances* define differently, as when both see the same service and each fills in its own defaults: both are kept, as `NAME-{instance}`.
 
 ### Mistakes
 
 **A service with a label that is misspelt, invalid or not allowed is not routed at all** until it is fixed, as with Traefik's Docker provider. To route it without that label could expose it, for example without its authentication. Other services aren't affected. The reason is in Traefik's log.
 
-Other `traefik.*` labels, such as `traefik.udp.*`, aren't supported: they are logged and ignored.
+That goes for near misses too, such as `traefik.https.routers...` or `traefik.enabled`. Other `traefik.*` labels, such as `traefik.udp.*` and `traefik.docker.*`, aren't supported: they are logged and ignored.
+
+Labels that turn something on or off (`tls=true`, `compress=true`) take only `true` or `false`, where Traefik's Docker provider takes anything but `true` for `false`.
 
 ### Security
 

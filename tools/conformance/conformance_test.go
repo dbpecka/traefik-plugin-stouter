@@ -139,6 +139,9 @@ func settings(t *testing.T, st reflect.Type, prefix string) []labelCase {
 			one(path, "7") // Seconds.
 		case ft.Kind() == reflect.Struct:
 			cases = append(cases, settings(t, ft, path)...)
+		case strings.HasSuffix(path, ".server.scheme"):
+			one(path, "h2c") // The plugin refuses those Traefik doesn't know.
+			one(path, "")
 		case ft.Kind() == reflect.String:
 			one(path, "text, with a comma")
 			one(path, "")
@@ -399,5 +402,18 @@ func TestExposedByDefault(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Traefik ignores a configuration whose maps are all nil, and would keep the
+// routes there were.
+func TestNothingRouted(t *testing.T) {
+	for _, runtime := range []string{plugins.YaegiV1, plugins.YaegiV2} {
+		t.Run(runtime, func(t *testing.T) {
+			got := runPlugin(t, runtime, []service{{Name: "off", Address: address, Meta: map[string]string{"traefik.enable": "false"}}}, nil)
+			if got.HTTP == nil || got.HTTP.Routers == nil || len(got.HTTP.Routers) != 0 {
+				t.Errorf("Traefik would ignore %+v", got.HTTP)
+			}
+		})
 	}
 }

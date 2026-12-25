@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -163,7 +164,7 @@ func TestBadLabels(t *testing.T) {
 		"traefik.http.services.s.weighted.services[0].name":     {"x", "no such setting"},
 		"traefik.http.serverstransports.t.insecureskipverify":   {"true", "allowedLabels"},
 		"traefik.http.routers.api.service":                      {"api@internal", "http.routers.api.service"},
-		"traefik.http.routers.api.middlewares":                  {"a, Dash@Internal", "@internal"},
+		"traefik.http.routers.api.middlewares":                  {"a, Dash@Internal", "Traefik's own"},
 		"traefik.http.middlewares.m.chain.middlewares":          {"x@internal", "@internal"},
 		"traefik.http.middlewares.m.errors.service":             {"api@internal", "@internal"},
 		"traefik.http.services.s.loadbalancer.serverstransport": {"x@internal", "@internal"},
@@ -188,13 +189,13 @@ func TestBadLabels(t *testing.T) {
 func TestUnsupportedLabels(t *testing.T) {
 	got, problems := build(t, labelInstance(t, "home"), svcWith("api", "h:1", map[string]string{
 		"owner": "me", "traefik.scheme": "h2c", "traefik.enable": "true",
-		"traefik.udp.routers.a.entrypoints": "x", "traefik.httpx": "x",
+		"traefik.udp.routers.a.entrypoints": "x", "traefik.docker.network": "x",
 	}))
 	if len(problems) != 2 {
 		t.Errorf("problems: %v", problems)
 	}
 	expectProblem(t, problems, "traefik.udp.routers.a.entrypoints", "isn't supported")
-	expectProblem(t, problems, "traefik.httpx", "isn't supported")
+	expectProblem(t, problems, "traefik.docker.network", "isn't supported")
 	if got["routers"]["stouter-home-api"] == "" {
 		t.Errorf("not routed: %v", got)
 	}
@@ -262,7 +263,7 @@ func TestTCPLabels(t *testing.T) {
 
 	// TCP only: no HTTP router, and no TLS that the labels don't ask for.
 	got, cfg := tcp(t, inst, svcWith("db", "h:1", db))
-	expect(t, "tcp", got, `{"routers":{"db":{"entryPoints":["postgres"],"rule":"HostSNI(`+"`*`"+`)","service":"stouter-home-db"}},`+
+	expect(t, "tcp", got, `{"middlewares":{},"routers":{"db":{"entryPoints":["postgres"],"rule":"HostSNI(`+"`*`"+`)","service":"stouter-home-db"}},`+
 		`"services":{"stouter-home-db":{"loadBalancer":{"servers":[{"address":"h:1"}]}}}}`)
 	if len(cfg.problems) > 0 || len(cfg.HTTP.Routers) > 0 || len(cfg.HTTP.Services) > 0 {
 		t.Errorf("%v %v", cfg.HTTP, cfg.problems)
@@ -273,7 +274,7 @@ func TestTCPLabels(t *testing.T) {
 	db["traefik.tcp.services.pg.loadbalancer.proxyprotocol"] = "true"
 	db["traefik.tcp.routers.db.tls"] = "false"
 	got, cfg = tcp(t, inst, svcWith("db", "h:1", db))
-	expect(t, "tcp", got, `{"routers":{"db":{"entryPoints":["postgres"],"rule":"HostSNI(`+"`*`"+`)","service":"pg"}},`+
+	expect(t, "tcp", got, `{"middlewares":{},"routers":{"db":{"entryPoints":["postgres"],"rule":"HostSNI(`+"`*`"+`)","service":"pg"}},`+
 		`"services":{"pg":{"loadBalancer":{"proxyProtocol":{"version":2},"servers":[{"address":"h:1"}]}}}}`)
 	if len(cfg.problems) > 0 || cfg.labelled["routers"]["admin"] == nil || cfg.HTTP.Services["stouter-home-db"] == nil {
 		t.Errorf("%v %v", cfg.labelled, cfg.problems)
@@ -281,7 +282,7 @@ func TestTCPLabels(t *testing.T) {
 
 	// A TCP middleware alone doesn't make the service a TCP one.
 	got, cfg = tcp(t, inst, svcWith("web", "h:1", map[string]string{"traefik.tcp.middlewares.few.inflightconn.amount": "3"}))
-	expect(t, "tcp", got, `{"middlewares":{"few":{"inFlightConn":{"amount":3}}}}`)
+	expect(t, "tcp", got, `{"middlewares":{"few":{"inFlightConn":{"amount":3}}},"routers":{},"services":{}}`)
 	if len(cfg.HTTP.Routers) != 1 {
 		t.Errorf("no HTTP router: %v", cfg.HTTP)
 	}
@@ -399,6 +400,7 @@ func TestLabelledServicesMerge(t *testing.T) {
 func TestAllowedLabels(t *testing.T) {
 	rule := "traefik.http.routers.api.rule"
 	middleware := "traefik.http.routers.api.middlewares"
+	domain := "traefik.http.routers.api.tls.domains[0].main"
 	for _, c := range []struct {
 		allowed     []string
 		label       string
@@ -413,6 +415,8 @@ func TestAllowedLabels(t *testing.T) {
 		{[]string{"http.middlewares", "http.routers.api"}, rule, true},
 		{[]string{"none"}, rule, false},
 		{[]string{"tcp.routers"}, rule, false},
+		{[]string{"http.routers.*.tls.domains"}, domain, true},
+		{[]string{"http.routers.*.tls.options"}, domain, false},
 	} {
 		got, problems := build(t, labelInstance(t, "home", c.allowed...), svcWith("api", "h:1", map[string]string{c.label: "x"}))
 		if (len(got["routers"]) == 1) != c.wantAllowed || (len(problems) == 0) != c.wantAllowed {
@@ -501,5 +505,171 @@ func TestProblemsAreLoggedOnce(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "traefik.http.routers.api.rul"); n != 1 {
 		t.Errorf("logged %d times:\n%s", n, logs.String())
+	}
+}
+
+// Traefik takes what follows an @ in a name as its provider, and finds the
+// service `api` of a router x@internal in its own.
+func TestNoWayToInternalServices(t *testing.T) {
+	inst := labelInstance(t, "home")
+	for _, svc := range []StouterService{
+		svcWith("a", "h:1", map[string]string{"traefik.http.routers.plugin.service": "api@internal"}),
+		svcWith("a", "h:1", map[string]string{"traefik.http.middlewares.plugin.chain.middlewares": "x@internal"}),
+		svcWith("a", "h:1", map[string]string{"traefik.http.routers.x@internal.service": "api"}),
+		svcWith("a", "h:1", map[string]string{"traefik.http.services.api@internal.loadbalancer.passhostheader": "true"}),
+		svcWith("a", "h:1", map[string]string{"traefik.http.middlewares.x@internal.chain.middlewares": "y"}),
+		svcWith("a", "h:1", map[string]string{"traefik.tcp.routers.x@internal.service": "api"}),
+		svcWith("a@internal", "h:1", map[string]string{"traefik.http.services.api.loadbalancer.passhostheader": "true"}),
+	} {
+		got, problems := build(t, inst, svc)
+		if len(got["routers"])+len(got["services"])+len(got["middlewares"]) != 0 || len(problems) != 1 {
+			t.Errorf("%v: %v %v", svc, got, problems)
+		}
+	}
+	// Text that refers to nothing is just text.
+	_, problems := build(t, inst, svcWith("a", "h:1", map[string]string{
+		"traefik.http.middlewares.h.headers.customrequestheaders.service": "ops@internal.example",
+		"traefik.http.middlewares.p.plugin.mail.service":                  "ops@internal.example",
+	}))
+	if len(problems) != 0 {
+		t.Error(problems)
+	}
+}
+
+// Traefik ignores a configuration whose maps are all missing, so when the
+// last route goes it must get empty ones.
+func TestNothingRoutedIsStillSent(t *testing.T) {
+	inst := labelInstance(t, "home")
+	for _, services := range [][]StouterService{
+		nil,
+		{svcWith("a", "h:1", map[string]string{"traefik.enable": "false"})},
+		{svcWith("a", "h:1", map[string]string{"traefik.http.routers.a.rul": "x"})},
+	} {
+		expect(t, "config", hashConfig(buildDynamicConfig([]instance{inst}, map[string][]StouterService{"home": services})),
+			`{"http":{"middlewares":{},"routers":{},"services":{}}}`)
+	}
+}
+
+// The server's address is stouter's, whatever the scheme says.
+func TestSchemes(t *testing.T) {
+	inst := labelInstance(t, "home")
+	for scheme, want := range map[string]string{
+		"": "http://h:1", "http": "http://h:1", "https": "https://h:1", "h2c": "h2c://h:1", "H2C": "h2c://h:1",
+		"http://10.0.0.1/?": "", "ftp": "",
+	} {
+		for _, meta := range []map[string]string{
+			{"traefik.scheme": scheme},
+			{"traefik.scheme": scheme, "traefik.http.middlewares.m.addprefix.prefix": "/x"},
+			{"traefik.http.services.s.loadbalancer.server.scheme": scheme},
+		} {
+			got, problems := build(t, inst, svcWith("a", "h:1", meta))
+			if want == "" {
+				if len(got["routers"])+len(got["services"]) != 0 {
+					t.Errorf("%v: %v", meta, got)
+				}
+				expectProblem(t, problems, "not routed", "http, https or h2c")
+				continue
+			}
+			for _, service := range got["services"] {
+				if !strings.Contains(service, `"url":"`+want+`"`) {
+					t.Errorf("%v: %s", meta, service)
+				}
+			}
+			if len(got["services"]) != 1 || len(problems) != 0 {
+				t.Errorf("%v: %v %v", meta, got, problems)
+			}
+		}
+	}
+}
+
+// A label meant for the plugin, but misspelt, isn't just ignored.
+func TestMisspeltLabels(t *testing.T) {
+	for _, label := range []string{
+		"traefik.https.routers.a.middlewares", "traefik.httpx", "traefik.tcpp.x", "traefik.enabled", "traefik.enable ", "Traefik.Enabled",
+	} {
+		got, problems := build(t, labelInstance(t, "home"), svcWith("a", "h:1", map[string]string{label: "false"}))
+		if len(got["routers"]) != 0 {
+			t.Errorf("%q: %v", label, got)
+		}
+		expectProblem(t, problems, "not routed", "misspelt")
+	}
+}
+
+func TestOnOffLabels(t *testing.T) {
+	for value, want := range map[string]string{
+		"true": `"tls":{}`, "1": `"tls":{}`, "": `"tls":{}`, "false": "off", "0": "off", "yes": "refused", "on": "refused",
+	} {
+		got, problems := build(t, labelInstance(t, "home"), svcWith("a", "h:1", map[string]string{"traefik.http.routers.a.tls": value}))
+		router, routed := got["routers"]["a"]
+		switch want {
+		case "refused":
+			if routed {
+				t.Errorf("tls=%s: %s", value, router)
+			}
+			expectProblem(t, problems, "isn't true or false")
+		case "off":
+			if !routed || strings.Contains(router, "tls") {
+				t.Errorf("tls=%s: %s %v", value, router, problems)
+			}
+		default:
+			if !strings.Contains(router, want) {
+				t.Errorf("tls=%s: %s %v", value, router, problems)
+			}
+		}
+	}
+}
+
+// One service seen by two instances: what its labels leave out differs.
+func TestSameRouterInTwoInstances(t *testing.T) {
+	a, b := labelInstance(t, "a"), labelInstance(t, "b")
+	meta := map[string]string{
+		"traefik.http.routers.api.middlewares": "auth@file",
+		"traefik.tcp.routers.db.rule":          "HostSNI(`*`)", "traefik.tcp.routers.db.entrypoints": "db",
+	}
+	cfg := buildDynamicConfig([]instance{a, b}, map[string][]StouterService{
+		"a": {svcWith("api", "h:1", meta)}, "b": {svcWith("api", "h:2", meta)},
+	})
+	got, problems := parse(t, cfg)
+	if len(problems) != 0 || len(got["routers"]) != 2 || len(cfg.tcp["routers"]) != 2 {
+		t.Fatalf("%v %v %v", got, cfg.tcp, problems)
+	}
+	for _, name := range []string{"a", "b"} {
+		if r := got["routers"]["api-"+name]; !strings.Contains(r, `"service":"stouter-`+name+`-api"`) || !strings.Contains(r, "auth@file") {
+			t.Errorf("%s: %s", name, r)
+		}
+		if cfg.tcp["routers"]["db-"+name] == nil {
+			t.Errorf("%s: %v", name, cfg.tcp["routers"])
+		}
+	}
+
+	// Two services of one instance still clash.
+	_, problems = build(t, a,
+		svcWith("x", "h:1", map[string]string{"traefik.http.routers.r.rule": "Host(`x`)"}),
+		svcWith("y", "h:2", map[string]string{"traefik.http.routers.r.rule": "Host(`y`)"}))
+	expectProblem(t, problems, `router "r" is defined differently`)
+}
+
+func TestProblemsAreStable(t *testing.T) {
+	meta := map[string]string{}
+	for _, name := range []string{"a", "b", "c", "d"} {
+		meta["traefik.http.services."+name+".loadbalancer.server.port"] = "1"
+		meta["traefik.tcp.services."+name+".loadbalancer.server.port"] = "1"
+	}
+	_, first := build(t, labelInstance(t, "home"), svcWith("x", "h:1", meta))
+	for i := 0; i < 30; i++ {
+		if _, problems := build(t, labelInstance(t, "home"), svcWith("x", "h:1", meta)); problems[0] != first[0] {
+			t.Fatalf("%q, then %q", first, problems)
+		}
+	}
+}
+
+// Traefik refuses all of a configuration for a number that overflows its int.
+func TestBigNumbers(t *testing.T) {
+	_, err := decodeScalar(&labelNode{value: "3000000000"}, "int")
+	if (err != nil) != (strconv.IntSize == 32) {
+		t.Errorf("int: %v", err)
+	}
+	if _, err := decodeScalar(&labelNode{value: "3000000000"}, "int64"); err != nil {
+		t.Errorf("int64: %v", err)
 	}
 }
