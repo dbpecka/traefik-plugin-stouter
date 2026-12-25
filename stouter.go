@@ -191,6 +191,7 @@ type instance struct {
 	certResolver  string
 	allowedLabels [][]string // Split at the dots; none are allowed if empty.
 	hidden        bool       // Unless a service's traefik.enable says otherwise.
+	stale         bool       // It didn't answer the last time.
 }
 
 // Provider implements the Traefik provider plugin interface.
@@ -209,6 +210,10 @@ func New(_ context.Context, config *Config, name string) (*Provider, error) {
 	d, err := time.ParseDuration(config.PollInterval)
 	if err != nil {
 		return nil, fmt.Errorf("invalid pollInterval %q: %w", config.PollInterval, err)
+	}
+
+	if d <= 0 {
+		return nil, fmt.Errorf("invalid pollInterval %q: must be more than 0", config.PollInterval)
 	}
 
 	if len(config.Instances) == 0 {
@@ -319,9 +324,13 @@ func (p *Provider) poll(ctx context.Context, cfgChan chan<- json.Marshaler) {
 	logged := make(map[string]bool)
 
 	for {
-		p.refreshAll(cache)
+		failed := p.refreshAll(cache)
+		instances := append([]instance(nil), p.instances...)
+		for i := range instances {
+			instances[i].stale = failed[instances[i].name]
+		}
 
-		cfg := buildDynamicConfig(p.instances, cache)
+		cfg := buildDynamicConfig(instances, cache)
 		current := make(map[string]bool, len(cfg.problems))
 		for _, problem := range cfg.problems {
 			if !logged[problem] && !current[problem] {
@@ -351,8 +360,9 @@ func (p *Provider) poll(ctx context.Context, cfgChan chan<- json.Marshaler) {
 }
 
 // refreshAll fetches every instance in parallel and updates cache in place.
-// Failed fetches leave the previous cache entry untouched.
-func (p *Provider) refreshAll(cache map[string][]StouterService) {
+// Failed fetches leave the previous cache entry untouched. It returns the
+// names of the instances they were for.
+func (p *Provider) refreshAll(cache map[string][]StouterService) map[string]bool {
 	type result struct {
 		name     string
 		services []StouterService
@@ -372,13 +382,16 @@ func (p *Provider) refreshAll(cache map[string][]StouterService) {
 	wg.Wait()
 	close(results)
 
+	failed := make(map[string]bool)
 	for r := range results {
 		if r.err != nil {
+			failed[r.name] = true
 			log.Printf("[stouter] instance %q: failed to fetch services: %v", r.name, r.err)
 			continue
 		}
 		cache[r.name] = r.services
 	}
+	return failed
 }
 
 // ---------------------------------------------------------------------------
@@ -437,7 +450,7 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 			}
 			if cfg != nil {
 				built = append(built, &builtService{
-					provider: inst.provider, instance: inst.name, origin: origin, key: defaultKey(inst, svc), cfg: cfg,
+					stale: inst.stale, provider: inst.provider, instance: inst.name, origin: origin, key: defaultKey(inst, svc), cfg: cfg,
 				})
 			}
 		}

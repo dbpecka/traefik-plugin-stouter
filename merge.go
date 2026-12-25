@@ -208,6 +208,17 @@ func checkMiddlewares(middlewares map[string]interface{}) error {
 		if types != 1 {
 			return fmt.Errorf("middleware %q in labels: must have one type, not %d", name, types)
 		}
+		tap := asObject(middleware["tap"])
+		for _, of := range []struct {
+			name string
+			conf map[string]interface{}
+		}{
+			{"errors", asObject(middleware["errors"])}, {"tap.request", asObject(tap["request"])}, {"tap.response", asObject(tap["response"])},
+		} {
+			if of.conf != nil && asString(of.conf["service"]) == "" {
+				return fmt.Errorf("middleware %q in labels: needs a service, in %s.service", name, of.name)
+			}
+		}
 	}
 	return nil
 }
@@ -381,6 +392,7 @@ type builtService struct {
 	origin   string // For messages.
 	key      string // The name of its default router and service.
 	cfg      *labelledConfig
+	stale    bool // Its instance didn't answer: this is what it said last.
 	dropped  bool
 }
 
@@ -431,6 +443,22 @@ const (
 // uses returns what the service's labels refer to, but for other providers'.
 func (s *builtService) uses() []object {
 	var used []object
+	for _, of := range s.labelled() {
+		for _, name := range sortedObjectKeys(of.objects) {
+			for _, ref := range s.references(of.kind, asObject(of.objects[name])) {
+				if !strings.Contains(ref.name, "@") {
+					used = append(used, ref)
+				}
+			}
+		}
+	}
+	return used
+}
+
+// references returns what one router, service or middleware refers to. Other
+// providers' have an @ in their name; the plugin's own don't.
+func (s *builtService) references(kind string, obj map[string]interface{}) []object {
+	var refs []object
 	add := func(kind string, value interface{}) {
 		names := asStrings(value)
 		if name := asString(value); name != "" {
@@ -443,37 +471,27 @@ func (s *builtService) uses() []object {
 			if kind == kindTLSOptions && name == "default" {
 				continue // Traefik's.
 			}
-			if name != "" && !strings.Contains(name, "@") {
-				used = append(used, object{kind, name})
+			if name != "" {
+				refs = append(refs, object{kind, name})
 			}
 		}
 	}
-	for _, name := range sortedObjectKeys(s.cfg.http.routers) {
-		router := subObject(s.cfg.http.routers, name)
-		add("middleware", router["middlewares"])
-		add("service", router["service"])
-		add(kindTLSOptions, subObject(router, "tls")["options"])
+	switch kind {
+	case "router", "TCP router":
+		protocol := strings.TrimSuffix(kind, "router")
+		add(protocol+"middleware", obj["middlewares"])
+		add(protocol+"service", obj["service"])
+		add(kindTLSOptions, subObject(obj, "tls")["options"])
+	case "service", "TCP service":
+		add("middleware", obj["middlewares"]) // TCP ones have none.
+		add(kindTransport, subObject(obj, "loadBalancer")["serversTransport"])
+	case "middleware":
+		add("middleware", subObject(obj, "chain")["middlewares"])
+		add("service", subObject(obj, "errors")["service"])
+		add("service", subObject(subObject(obj, "tap"), "request")["service"])
+		add("service", subObject(subObject(obj, "tap"), "response")["service"])
 	}
-	for _, name := range sortedObjectKeys(s.cfg.http.services) {
-		service := subObject(s.cfg.http.services, name)
-		add("middleware", service["middlewares"])
-		add(kindTransport, subObject(service, "loadBalancer")["serversTransport"])
-	}
-	for _, name := range sortedObjectKeys(s.cfg.http.middlewares) {
-		middleware := subObject(s.cfg.http.middlewares, name)
-		add("middleware", subObject(middleware, "chain")["middlewares"])
-		add("service", subObject(middleware, "errors")["service"])
-	}
-	for _, name := range sortedObjectKeys(s.cfg.tcp.routers) {
-		router := subObject(s.cfg.tcp.routers, name)
-		add("TCP middleware", router["middlewares"])
-		add("TCP service", router["service"])
-		add(kindTLSOptions, subObject(router, "tls")["options"])
-	}
-	for _, name := range sortedObjectKeys(s.cfg.tcp.services) {
-		add(kindTransport, subObject(subObject(s.cfg.tcp.services, name), "loadBalancer")["serversTransport"])
-	}
-	return used
+	return refs
 }
 
 // dropConflicting marks the services that can't be routed beside the others
@@ -526,42 +544,49 @@ func dropConflicting(services []*builtService) []string {
 	}
 	first := make(map[object]definition)
 	other := make(map[object]definition) // The first that isn't like it.
-	for _, s := range services {
-		if s.dropped {
-			continue
-		}
-		for _, of := range s.labelled() {
-			for name, obj := range of.objects {
-				o := scoped(s, of.kind, name)
-				d := definition{definitionJSON(obj), s}
-				if known, ok := first[o]; !ok {
-					first[o] = d
-				} else if _, ok := other[o]; !ok && known.json != d.json {
-					other[o] = d
+	const differs = "%s %q in its labels is defined differently by %s"
+	eachDefinition := func(stale bool, do func(s *builtService, kind, name string, o object, json string)) {
+		for _, s := range services {
+			if s.stale != stale {
+				continue
+			}
+			for _, of := range s.labelled() {
+				for _, name := range sortedObjectKeys(of.objects) {
+					if !s.dropped {
+						do(s, of.kind, name, scoped(s, of.kind, name), definitionJSON(of.objects[name]))
+					}
 				}
 			}
 		}
 	}
-	for _, s := range services {
-		if s.dropped {
-			continue
-		}
-		for _, of := range s.labelled() {
-			for _, name := range sortedObjectKeys(of.objects) {
-				o := scoped(s, of.kind, name)
-				clash, ok := other[o]
-				if !ok || s.dropped {
-					continue
+	// What an instance that doesn't answer said last mustn't get in the way of
+	// what the others say now.
+	for _, stale := range []bool{false, true} {
+		if stale {
+			eachDefinition(stale, func(s *builtService, kind, name string, o object, json string) {
+				if known, ok := first[o]; ok && (known.json != json || other[o].by != nil) {
+					drop(s, differs+", and its instance doesn't answer", kind, name, known.by.origin)
 				}
-				if first[o].json != definitionJSON(of.objects[name]) {
+			})
+		}
+		eachDefinition(stale, func(s *builtService, kind, name string, o object, json string) {
+			if known, ok := first[o]; !ok {
+				first[o] = definition{json, s}
+			} else if _, ok := other[o]; !ok && known.json != json {
+				other[o] = definition{json, s}
+			}
+		})
+		eachDefinition(stale, func(s *builtService, kind, name string, o object, json string) {
+			if clash, ok := other[o]; ok {
+				if first[o].json != json {
 					clash = first[o]
 				}
-				drop(s, "%s %q in its labels is defined differently by %s", of.kind, name, clash.by.origin)
+				drop(s, differs, kind, name, clash.by.origin)
 			}
-		}
+		})
 	}
 
-	dropCircular(services, drop)
+	checkReferences(services, drop)
 
 	// What uses something that isn't there goes, then what used that...
 	defined := make(map[object]int)
@@ -621,49 +646,59 @@ func dropConflicting(services []*builtService) []string {
 	return problems
 }
 
-// dropCircular drops the services that define a chain of middlewares that
-// contains itself, or one that contains such a chain: Traefik refuses those.
-func dropCircular(services []*builtService, drop func(*builtService, string, ...interface{})) {
-	open := make(map[string]int)        // Chain -> how many of its middlewares may be circular.
-	chains := make(map[string][]string) // Middleware -> the chains it is in.
+// maxReferences is how much a router can use: its middlewares, those of the
+// chains among them, and so on. Each is built as often as it is referred to,
+// and chains of two chains of two... would keep Traefik busy forever.
+const maxReferences = 100
+
+// checkReferences drops the services that define what refers to itself in the
+// end, such as a chain of middlewares in itself, which Traefik refuses, or
+// what refers to too much.
+func checkReferences(services []*builtService, drop func(*builtService, string, ...interface{})) {
+	open := make(map[object]int)       // How many of what it refers to may be circular.
+	users := make(map[object][]object) // What refers to it, as often as it does.
+	size := make(map[object]int)       // How much it refers to, directly or not.
 	for _, s := range services {
 		if s.dropped {
 			continue
 		}
-		for _, name := range sortedObjectKeys(s.cfg.http.middlewares) {
-			if _, ok := open[name]; ok {
-				continue // The same, of another service.
-			}
-			members := asStrings(subObject(subObject(s.cfg.http.middlewares, name), "chain")["middlewares"])
-			open[name] = len(members)
-			for _, member := range members {
-				if s.provider != "" {
-					member = strings.TrimSuffix(member, "@"+s.provider)
+		for _, of := range s.labelled() {
+			for _, name := range sortedObjectKeys(of.objects) {
+				o := object{of.kind, name}
+				if _, ok := open[o]; ok {
+					continue // The same, of another service.
 				}
-				chains[member] = append(chains[member], name)
+				refs := s.references(of.kind, asObject(of.objects[name]))
+				open[o] = len(refs)
+				for _, ref := range refs {
+					users[ref] = append(users[ref], o)
+				}
 			}
 		}
 	}
 
-	// Those not defined by labels, or in which nothing is open, aren't.
-	var closed []string
-	for member := range chains {
-		if _, ok := open[member]; !ok {
-			closed = append(closed, member)
+	// Those that labels don't define, or that refer to nothing open, aren't.
+	var closed []object
+	for ref := range users {
+		if _, ok := open[ref]; !ok {
+			closed = append(closed, ref)
 		}
 	}
-	for name, members := range open {
-		if members == 0 {
-			closed = append(closed, name)
+	for o, refs := range open {
+		if refs == 0 {
+			closed = append(closed, o)
 		}
 	}
 	for len(closed) > 0 {
-		member := closed[0]
+		o := closed[0]
 		closed = closed[1:]
-		for _, chain := range chains[member] {
-			open[chain]--
-			if open[chain] == 0 {
-				closed = append(closed, chain)
+		for _, user := range users[o] {
+			if size[user] <= maxReferences { // Or it could overflow.
+				size[user] += 1 + size[o]
+			}
+			open[user]--
+			if open[user] == 0 {
+				closed = append(closed, user)
 			}
 		}
 	}
@@ -672,10 +707,20 @@ func dropCircular(services []*builtService, drop func(*builtService, string, ...
 		if s.dropped {
 			continue
 		}
-		for _, name := range sortedObjectKeys(s.cfg.http.middlewares) {
-			if open[name] > 0 {
-				drop(s, "middleware %q in its labels is a chain that contains itself, or one that does", name)
-				break
+		// Routers last: they but refer to what is wrong.
+		kinds := s.labelled()
+		for i := len(kinds) - 1; i >= 0; i-- {
+			of := kinds[i]
+			for _, name := range sortedObjectKeys(of.objects) {
+				o := object{of.kind, name}
+				if s.dropped {
+					break
+				}
+				if open[o] > 0 {
+					drop(s, "%s %q in its labels refers to itself, or to one that does", of.kind, name)
+				} else if size[o] > maxReferences {
+					drop(s, "%s %q in its labels refers to more than %d middlewares and services, with what those refer to", of.kind, name, maxReferences)
+				}
 			}
 		}
 	}

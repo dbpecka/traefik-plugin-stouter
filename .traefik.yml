@@ -5,6 +5,10 @@ summary: Dynamic Traefik configuration from stouter tunneled services
 
 testData:
   pollInterval: 5s
-  endpoint: http://127.0.0.1:5381
-  defaultEntryPoints:
-    - web
+  instances:
+    - name: home
+      endpoint: http://127.0.0.1:5381
+      ruleTemplate: "Host(`{{ .Name }}.stouter.local`)"
+      defaultEntryPoints:
+        - web
+      certResolver: acme

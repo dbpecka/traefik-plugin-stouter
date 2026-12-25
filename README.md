@@ -52,6 +52,8 @@ providers:
           certResolver: acme-staging
 ```
 
+Traefik ignores options it doesn't know without a word: check their names, and that those below are under `instances`, above all `allowedLabels` and `exposedByDefault`.
+
 ### Top-level options
 
 | Option | Default | Description |
@@ -109,7 +111,7 @@ stouter service add ... --name api \
 
 Stouter can also read them from a file (`--meta @api.labels`), one a line, which saves quoting the backquotes.
 
-Every HTTP and TCP setting that Traefik v3.8.3 takes from labels is known. An older Traefik ignores those it doesn't have. UDP isn't supported, as stouter doesn't tunnel it.
+Every HTTP and TCP setting that Traefik v3.8.3 takes from labels is known. An older Traefik doesn't have them all: it drops a router whose middleware is of a type it doesn't know, and **ignores other settings without a word**. In particular, before v3.7 it ignores `traefik.http.services.NAME.middlewares`, such as authentication: give them to the routers instead. UDP isn't supported, as stouter doesn't tunnel it.
 
 `traefik.enable=false` keeps a service off Traefik altogether. With `exposedByDefault: false`, only those with `traefik.enable=true` are on it.
 
@@ -158,11 +160,11 @@ The exception is a router that two *instances* define differently, as when both 
 
 That goes for all `traefik.*` labels the plugin doesn't know, such as `traefik.https.routers...` or `traefik.enabled`, but for `traefik.udp.*`, `traefik.docker.*` and `traefik.swarm.*`: they are logged and ignored.
 
-It also goes for a service whose labels use a middleware or service (without an `@`) that no routed service defines, say because the one that did is gone, or a chain that contains itself. Labels can't define TLS options or a `serverstransport`, so those need an `@`, as in `NAME@file`. Traefik's Docker provider loses only the router concerned, but then another of the service's routers may match the same requests, without the middleware.
+It also goes for a service whose labels use a middleware or service (without an `@`) that no routed service defines, say because the one that did is gone, or one that refers to itself in the end, such as a chain in itself. Labels can't define TLS options or a `serverstransport`, so those need an `@`, as in `NAME@file`. Traefik's Docker provider loses only the router concerned, but then another of the service's routers may match the same requests, without the middleware.
 
 Other services aren't affected, unless they use what the service defined.
 
-**What only Traefik can tell is not covered**: a mistake in a rule or in a setting's value (`PathPrefx(...)`, an invalid IP range), or an `@file` middleware or an entrypoint that doesn't exist. Traefik then drops just that router, and logs why. So don't let a service have a protected router for `/admin` beside an open one for the rest, unless the backend protects `/admin` too: requests for it would reach the open one.
+**What only Traefik can tell is not covered**: a mistake in a rule or in a setting's value (`PathPrefx(...)`, an invalid IP range), a setting a middleware can't do without, or an `@file` middleware or an entrypoint that doesn't exist. Traefik then drops just that router, and logs why. So don't let a service have a protected router for `/admin` beside an open one for the rest, unless the backend protects `/admin` too: requests for it would reach the open one.
 
 Labels that turn something on or off (`tls=true`, `compress=true`) take only `true` or `false`, where Traefik's Docker provider takes anything but `true` for `false`.
 
@@ -177,7 +179,7 @@ allowedLabels:
 
 `allowedLabels: [none]` allows none. Labels can never refer to Traefik's own `@internal` services, such as `api@internal`.
 
-Numbers known to crash Traefik are refused: `ratelimit.average` is limited to 1000000000, `ratelimit.redis`'s connections to 1000, and `forwardauth`'s body sizes to 64 MiB (or `-1`, any size).
+Numbers known to crash Traefik are refused: `ratelimit.average` is limited to 1000000000, `ratelimit.redis`'s connections to 1000, and `forwardauth`'s body sizes to 64 MiB (or `-1`, any size). A router can use 100 middlewares, with those in chains, and health checks need an interval of 100ms or more.
 
 Don't put secrets, such as `basicauth.users`, in labels: stouter shares `meta` with all its nodes. Define such middlewares in Traefik's file provider and refer to them as `NAME@file`.
 
@@ -187,7 +189,7 @@ If a service runs on several nodes, give each instance the same labels, as stout
 
 1. The plugin polls `GET {endpoint}/services` on every instance in parallel, on the configured interval.
 2. Each service in the response gets a Traefik HTTP router and load-balancer service, keyed as `stouter-{instance}-{service}`, or those its [labels](#labels) define.
-3. If a single instance's fetch fails on a tick, its previously known routes are preserved — only the failing instance is affected.
+3. If a single instance's fetch fails on a tick, its previously known routes are preserved — only the failing instance is affected. If the labels of the others change meanwhile, theirs win over what it said last.
 4. The merged configuration is only pushed to Traefik when the union of services actually changes.
 
 ## Development

@@ -33,12 +33,14 @@ func Build(in string) string {
 	if err := json.Unmarshal([]byte(in), &services); err != nil {
 		return err.Error()
 	}
+	_, stale := services["stale"]
 	allowed, _ := parseAllowedLabels(nil)
 	var instances []instance
 	for _, name := range []string{"a", "a-b"} {
 		instances = append(instances, instance{
 			provider: "plugin-stouter", name: name, entryPoints: []string{"web"}, certResolver: "le",
 			ruleTpl: template.Must(template.New("").Parse("Host({{ .Name }})")), allowedLabels: allowed,
+			stale: stale && name == "a-b",
 		})
 	}
 	cfg := buildDynamicConfig(instances, services)
@@ -101,7 +103,7 @@ func randomServices(r *rand.Rand) string {
 			{service + ".loadbalancer.healthcheck.port", "1"}, {service + ".loadbalancer.serverstransport", pick("t@file", "t")},
 			{middleware + ".addprefix.prefix", pick("/1", "/2")}, {middleware + ".chain.middlewares", names()},
 			{middleware + ".ratelimit.average", pick("1", "9999999999")}, {middleware + ".compress", pick("true", "false")},
-			{middleware + ".headers.customrequestheaders.X.Y", "1"}, {middleware + ".errors.service", name()},
+			{middleware + ".headers.customrequestheaders.X.Y", "1"}, {middleware + ".errors.service", name()}, {middleware + ".tap.request.service", name()}, {service + ".middlewares", names()},
 			{middleware + ".plugin.p.list[0].a", "1"}, {middleware + ".plugin." + name() + ".b", "2"},
 			{tcpService + ".loadbalancer.server.tls", "true"}, {tcpService + ".loadbalancer.proxyprotocol.version", pick("1", "2")},
 			{"traefik.tcp.middlewares." + name() + ".inflightconn.amount", pick("1", "2")},
@@ -126,6 +128,9 @@ func randomServices(r *rand.Rand) string {
 			}
 			instances[instance] = append(instances[instance], s)
 		}
+	}
+	if r.Intn(3) == 0 {
+		instances["stale"] = nil
 	}
 	data, err := json.Marshal(instances)
 	if err != nil {

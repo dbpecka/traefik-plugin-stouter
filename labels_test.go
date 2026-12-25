@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -893,9 +894,25 @@ func TestBrokenMiddlewares(t *testing.T) {
 		{"blank", map[string]string{router + "entrypoints": "web,,b"}},
 		{"blank", map[string]string{m + "c.chain.middlewares": "x@file,,y@file"}},
 		{"blank", map[string]string{"traefik.tcp.routers.r.middlewares": "x@file,"}},
-		{"contains itself", map[string]string{m + "c.chain.middlewares": "x@file,c"}},
-		{"contains itself", map[string]string{m + "c.chain.middlewares": "c@plugin-stouter"}},
-		{"contains itself", map[string]string{m + "c.chain.middlewares": "d", m + "d.chain.middlewares": "e", m + "e.chain.middlewares": "d"}},
+		{"refers to itself", map[string]string{m + "c.chain.middlewares": "x@file,c"}},
+		{"refers to itself", map[string]string{m + "c.chain.middlewares": "c@plugin-stouter"}},
+		{"refers to itself", map[string]string{m + "c.chain.middlewares": "d", m + "d.chain.middlewares": "e", m + "e.chain.middlewares": "d"}},
+		{"refers to itself", map[string]string{
+			m + "e.errors.service": "s", "traefik.http.services.s.middlewares": "e", "traefik.http.services.s.loadbalancer.passhostheader": "true",
+		}},
+		{"errors.service", map[string]string{m + "e.errors.status": "500"}},
+		{"refers to itself", map[string]string{
+			m + "e.tap.response.service": "s", "traefik.http.services.s.middlewares": "e", "traefik.http.services.s.loadbalancer.passhostheader": "true",
+		}},
+		{"tap.request.service", map[string]string{m + "e.tap.request.path": "/"}},
+		{`the service "gone"`, map[string]string{m + "e.tap.request.service": "gone"}},
+		{`the service "gone"`, map[string]string{m + "e.tap.response.service": "gone"}},
+		{"NAME@PROVIDER", map[string]string{router + "middlewares": "a@plugin-stouter@plugin-stouter"}},
+		{"NAME@PROVIDER", map[string]string{router + "middlewares": "a@"}},
+		{"NAME@PROVIDER", map[string]string{router + "service": "@file"}},
+		{"at least 100ms", map[string]string{"traefik.http.services.s.loadbalancer.healthcheck.interval": "1ns"}},
+		{"at least 100ms", map[string]string{"traefik.tcp.services.s.loadbalancer.healthcheck.unhealthyinterval": "1ms"}},
+		{"more than 100", map[string]string{router + "middlewares": strings.Repeat("a@file,", 200) + "a@file"}},
 		{"one type, not 2", map[string]string{m + "a.basicauth.users": "u:p", m + "a.headers.framedeny": "true"}},
 		{"one type, not 2", map[string]string{m + "a.plugin.p.x": "1", m + "a.plugin.q.x": "1"}},
 		{"one type, not 0", map[string]string{m + "a.compress": "false"}},
@@ -918,6 +935,13 @@ func TestBrokenMiddlewares(t *testing.T) {
 	if len(problems) != 0 || len(got["middlewares"]) != 4 {
 		t.Errorf("%v %v", got, problems)
 	}
+	// An error page from the same service isn't a circle.
+	got, problems = build(t, inst, svcWith("a", "h:1", map[string]string{
+		"traefik.http.services.s.loadbalancer.passhostheader": "true", router + "middlewares": "e", m + "e.errors.service": "s",
+	}))
+	if len(problems) != 0 || len(got["routers"]) != 1 {
+		t.Errorf("%v %v", got, problems)
+	}
 }
 
 // Whether a later router lacks what an earlier one has. (tools/conformance
@@ -934,4 +958,92 @@ func TestLaterRouterLacks(t *testing.T) {
 		"traefik.tcp.routers.a.rule": "HostSNI(`*`)", "traefik.tcp.routers.a.entrypoints": "t", "traefik.tcp.routers.b.rule": "HostSNI(`*`)",
 	}))
 	expectProblem(t, problems, "not routed", `"b"`, "needs `entrypoints`")
+}
+
+// Chains of two of the next chain: 2^40 middlewares for Traefik to build.
+func TestExponentialChains(t *testing.T) {
+	chains := func(depth int) map[string]string {
+		meta := map[string]string{"traefik.http.routers.r.middlewares": "c0"}
+		for i := 0; i < depth; i++ {
+			next := "c" + strconv.Itoa(i+1)
+			meta["traefik.http.middlewares.c"+strconv.Itoa(i)+".chain.middlewares"] = next + "," + next
+		}
+		meta["traefik.http.middlewares.c"+strconv.Itoa(depth)+".addprefix.prefix"] = "/x"
+		return meta
+	}
+	inst := labelInstance(t, "home")
+	for _, depth := range []int{6, 40, 300} {
+		got, problems := build(t, inst, svcWith("a", "h:1", chains(depth)), svcWith("b", "h:2", nil))
+		if len(got["routers"]) != 1 {
+			t.Errorf("%d: %v", depth, got["routers"])
+		}
+		expectProblem(t, problems, `service "a": not routed`, "more than 100")
+	}
+	if got, problems := build(t, inst, svcWith("a", "h:1", chains(4))); len(got["routers"]) != 1 || len(problems) != 0 {
+		t.Errorf("%v %v", got, problems)
+	}
+}
+
+// An instance that is down doesn't keep the others from changing labels.
+func TestStaleInstanceClash(t *testing.T) {
+	a, b, c := labelInstance(t, "a"), labelInstance(t, "b"), labelInstance(t, "c")
+	b.stale, c.stale = true, true
+	svc := func(average string) []StouterService {
+		return []StouterService{svcWith("api", "h:1", map[string]string{"traefik.http.middlewares.m.ratelimit.average": average})}
+	}
+	for _, instances := range [][]instance{{a, b}, {b, a}} {
+		got, problems := parse(t, buildDynamicConfig(instances, map[string][]StouterService{"a": svc("60"), "b": svc("50")}))
+		if len(got["routers"]) != 1 || got["routers"]["stouter-a-api"] == "" || !strings.Contains(got["middlewares"]["m"], "60") || len(problems) != 1 {
+			t.Errorf("%v %v", got, problems)
+		}
+		expectProblem(t, problems, `instance "b"`, "not routed", "doesn't answer")
+	}
+	// The same as before: still routed.
+	got, problems := parse(t, buildDynamicConfig([]instance{b, a}, map[string][]StouterService{"a": svc("50"), "b": svc("50")}))
+	if len(got["routers"]) != 2 || len(problems) != 0 {
+		t.Errorf("%v %v", got, problems)
+	}
+	// Two that are down, or three of which two clash, as if they weren't.
+	got, _ = parse(t, buildDynamicConfig([]instance{b, c}, map[string][]StouterService{"b": svc("50"), "c": svc("60")}))
+	if len(got["routers"]) != 0 {
+		t.Errorf("%v", got)
+	}
+	d := labelInstance(t, "d")
+	got, _ = parse(t, buildDynamicConfig([]instance{a, b, d}, map[string][]StouterService{"a": svc("50"), "b": svc("50"), "d": svc("60")}))
+	if len(got["routers"]) != 0 {
+		t.Errorf("%v", got)
+	}
+}
+
+func TestNewRefusesPollIntervals(t *testing.T) {
+	for _, interval := range []string{"0s", "-1s"} {
+		config := CreateConfig()
+		config.PollInterval = interval
+		if _, err := New(context.Background(), config, "x"); err == nil {
+			t.Errorf("%s allowed", interval)
+		}
+	}
+}
+
+// Through the poll loop: the instance's failure is what makes it stale.
+func TestFailedInstanceIsStale(t *testing.T) {
+	services := `[{"name":"api","address":"h:1","meta":{"traefik.http.middlewares.m.ratelimit.average":"50"}}]`
+	var down atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if down.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(services))
+	}))
+	defer srv.Close()
+	p := &Provider{httpClient: srv.Client(), instances: []instance{{name: "a", endpoint: srv.URL}}}
+	cache := make(map[string][]StouterService)
+	if failed := p.refreshAll(cache); len(failed) != 0 || len(cache["a"]) != 1 {
+		t.Errorf("%v %v", failed, cache)
+	}
+	down.Store(true)
+	if failed := p.refreshAll(cache); !failed["a"] || len(cache["a"]) != 1 {
+		t.Errorf("%v %v", failed, cache)
+	}
 }

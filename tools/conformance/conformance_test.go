@@ -23,6 +23,7 @@ import (
 	"github.com/traefik/traefik/v3/pkg/config/label"
 	"github.com/traefik/traefik/v3/pkg/plugins"
 	"github.com/traefik/traefik/v3/pkg/safe"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -232,6 +233,13 @@ func TestLabelsDecodeAsInTraefik(t *testing.T) {
 	// A middleware can have but one type, and must.
 	byType := map[string][]labelCase{}
 	for _, c := range append(middlewares, tcpMiddlewares...) {
+		// These must refer to a service.
+		for _, of := range []string{".errors", ".tap.request", ".tap.response"} {
+			key := "traefik.http.middlewares.NAME" + of + ".service"
+			if strings.Contains(fmt.Sprint(c), of+".") && c[key] == "" {
+				c[key] = "a@file"
+			}
+		}
 		var kind string
 		off := false
 		for name, value := range c {
@@ -463,5 +471,29 @@ func TestReferenceToItself(t *testing.T) {
 				t.Errorf("routers: %v", got.HTTP.Routers)
 			}
 		})
+	}
+}
+
+// The plugin catalog shows the manifest's test data as how to configure the
+// plugin. Traefik ignores options that are misplaced.
+func TestManifestTestData(t *testing.T) {
+	data, err := os.ReadFile("../../.traefik.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest plugins.Manifest
+	if err := yaml.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	instances, _ := manifest.TestData["instances"].([]any)
+	if manifest.Import != module || len(manifest.TestData) != 2 || manifest.TestData["pollInterval"] == nil || len(instances) != 1 {
+		t.Fatalf("%+v", manifest)
+	}
+	options, _ := instances[0].(map[string]any)
+	delete(options, "endpoint")
+	got := runPlugin(t, plugins.YaegiV1, []service{{Name: "a", Address: address}}, options)
+	router := got.HTTP.Routers["stouter-home-a"]
+	if router == nil || router.Rule != "Host(`a.stouter.local`)" || !slices.Equal(router.EntryPoints, []string{"web"}) || router.TLS.CertResolver != "acme" {
+		t.Errorf("%+v", router)
 	}
 }

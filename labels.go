@@ -82,6 +82,9 @@ const (
 	maxLabelLength = 1000 // Of its name.
 )
 
+// minCheckInterval keeps health checks from taking all of Traefik's time.
+const minCheckInterval = 100 * time.Millisecond
+
 // labelLimits are the settings Traefik allocates memory by, without a limit
 // of its own: too high a number (or for poolSize, a negative one) crashes it,
 // or stops it from applying any configuration.
@@ -188,6 +191,12 @@ func decodeStruct(node *labelNode, typeName string, obj map[string]interface{}) 
 				if limit, ok := labelLimits[typeName+"."+field.JSON]; ok {
 					if v := asInt(obj[field.JSON]); v < limit[0] || v > limit[1] {
 						return fmt.Errorf("label %s: must be from %d to %d", child.label(), limit[0], limit[1])
+					}
+				}
+				if strings.HasSuffix(typeName, "HealthCheck") && strings.HasSuffix(strings.ToLower(field.JSON), "interval") {
+					// None (0) is Traefik's to say.
+					if d, err := time.ParseDuration(asString(obj[field.JSON])); err == nil && d > 0 && d < minCheckInterval {
+						return fmt.Errorf("label %s: must be at least %v", child.label(), minCheckInterval)
 					}
 				}
 				found = true
@@ -364,7 +373,10 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 // the like (api@internal).
 func checkReference(node *labelNode, field schemaField, value string) error {
 	switch field.JSON {
-	case "service", "middlewares", "serversTransport":
+	case "service", "middlewares", "serversTransport", "options":
+		if at := strings.Index(value, "@"); at == 0 || at >= 0 && (at == len(value)-1 || strings.Count(value, "@") > 1) {
+			return fmt.Errorf("label %s: %q isn't NAME or NAME@PROVIDER", node.label(), value)
+		}
 		if strings.Contains(strings.ToLower(value), "@internal") {
 			return fmt.Errorf("label %s: %s is Traefik's own, which labels can't refer to", node.label(), value)
 		}
