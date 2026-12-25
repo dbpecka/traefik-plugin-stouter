@@ -16,6 +16,8 @@ exclude github.com/tencentcloud/tencentcloud-sdk-go v3.0.83+incompatible
 require (
 	github.com/traefik/paerser v0.2.2
 	github.com/traefik/traefik/v3 v3.8.3
+	github.com/traefik/yaegi v0.16.3
+	github.com/traefik/yaegi/v2 v2.0.2
 )
 
 require (
@@ -90,8 +92,6 @@ require (
 	github.com/stealthrocket/wazergo v0.19.1 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect
 	github.com/traefik/traefik/dynamic/ext v0.0.0-00010101000000-000000000000 // indirect
-	github.com/traefik/yaegi v0.16.3 // indirect
-	github.com/traefik/yaegi/v2 v2.0.2 // indirect
 	github.com/unrolled/render v1.0.2 // indirect
 	github.com/vulcand/oxy/v2 v2.3.2 // indirect
 	github.com/x448/float16 v0.8.4 // indirect

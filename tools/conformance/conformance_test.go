@@ -142,7 +142,7 @@ func settings(t *testing.T, st reflect.Type, prefix string) []labelCase {
 			one(path, "7") // Seconds.
 		case ft.Kind() == reflect.Struct:
 			cases = append(cases, settings(t, ft, path)...)
-		case f.Name == "Service" && ft.Kind() == reflect.String:
+		case slices.Contains([]string{"Service", "ServersTransport", "Options"}, f.Name) && ft.Kind() == reflect.String:
 			one(path, "a@file") // The plugin refuses those that aren't there.
 			one(path, "")
 		case f.Name == "Middlewares" && ft.Kind() == reflect.Slice:
@@ -174,7 +174,7 @@ func settings(t *testing.T, st reflect.Type, prefix string) []labelCase {
 		case ft.Kind() == reflect.Map && ft.Elem().Kind() == reflect.Map:
 			cases = append(cases, labelCase{
 				path + ".one.text": "x", path + ".one.deep.er": "true", path + ".one.list[0].a": "1",
-				path + ".one.list[1].a": "2", path + ".two.names[0]": "n",
+				path + ".one.list[1].a": "2", path + ".one.names[0]": "n",
 			})
 		default:
 			t.Fatalf("%s: no sample for %s", path, ft)
@@ -229,14 +229,37 @@ func TestLabelsDecodeAsInTraefik(t *testing.T) {
 		}
 	}
 
+	// A middleware can have but one type, and must.
+	byType := map[string][]labelCase{}
+	for _, c := range append(middlewares, tcpMiddlewares...) {
+		var kind string
+		off := false
+		for name, value := range c {
+			parts := strings.Split(name, ".")
+			kind = strings.Join(parts[:5], ".")
+			off = len(parts) == 5 && value == "false"
+		}
+		if !off {
+			byType[kind] = append(byType[kind], c)
+		}
+	}
+
 	var cases []labelCase
-	for _, kind := range [][]labelCase{routers, services, middlewares, tcpRouters, tcpServices, tcpMiddlewares} {
+	kinds := [][]labelCase{routers, services, tcpRouters, tcpServices}
+	for _, name := range slices.Sorted(maps.Keys(byType)) {
+		kinds = append(kinds, byType[name])
+	}
+	for _, kind := range kinds {
 		cases = append(cases, kind...)
 		cases = append(cases, both(kind, nil))
 	}
-	cases = append(cases, both(append(routers, services...), middlewares),
-		both(append(tcpRouters, tcpServices...), tcpMiddlewares),
-		both(append(append(tcpRouters, tcpServices...), tcpMiddlewares...), append(append(routers, services...), middlewares...)),
+	limits, tcpLimits := byType["traefik.http.middlewares.NAME.ratelimit"], byType["traefik.tcp.middlewares.NAME.ipallowlist"]
+	if len(byType) != 30 || len(limits) == 0 || len(tcpLimits) == 0 {
+		t.Fatalf("types of middlewares: %v", slices.Sorted(maps.Keys(byType)))
+	}
+	cases = append(cases, both(append(routers, services...), limits),
+		both(append(tcpRouters, tcpServices...), tcpLimits),
+		both(append(append(tcpRouters, tcpServices...), tcpLimits...), append(append(routers, services...), limits...)),
 		labelCase{ // As people write them.
 			"traefik.HTTP.Routers.NAME.Rule":                                      "Host(`a.test`) && PathPrefix(`/v1`)",
 			"traefik.http.routers.NAME.middlewares":                               "NAME,auth@file",

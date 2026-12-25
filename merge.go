@@ -171,6 +171,11 @@ func buildLabelled(inst instance, svc StouterService, labels map[string]string) 
 		http: newProtocolConfig(conf, "http"),
 		tcp:  newProtocolConfig(conf, "tcp"),
 	}
+	for _, middlewares := range []map[string]interface{}{cfg.http.middlewares, cfg.tcp.middlewares} {
+		if err := checkMiddlewares(middlewares); err != nil {
+			return nil, err
+		}
+	}
 	isTCP := len(cfg.tcp.routers) > 0 || len(cfg.tcp.services) > 0
 	if isTCP {
 		if err := completeTCP(cfg, inst, svc); err != nil {
@@ -186,6 +191,27 @@ func buildLabelled(inst instance, svc StouterService, labels map[string]string) 
 	return cfg, nil
 }
 
+// checkMiddlewares checks that each is one thing: Traefik refuses one that is
+// several, or none (compress=false).
+func checkMiddlewares(middlewares map[string]interface{}) error {
+	for _, name := range sortedObjectKeys(middlewares) {
+		types := 0
+		middleware := asObject(middlewares[name])
+		for _, conf := range middleware {
+			if conf != nil {
+				types++
+			}
+		}
+		if plugins := asObject(middleware["plugin"]); len(plugins) > 1 {
+			types = len(plugins)
+		}
+		if types != 1 {
+			return fmt.Errorf("middleware %q in labels: must have one type, not %d", name, types)
+		}
+	}
+	return nil
+}
+
 func completeHTTP(cfg *labelledConfig, inst instance, svc StouterService) error {
 	serviceName := defaultKey(inst, svc)
 	if len(cfg.http.services) == 0 {
@@ -197,7 +223,7 @@ func completeHTTP(cfg *labelledConfig, inst instance, svc StouterService) error 
 	}
 	for _, name := range sortedObjectKeys(cfg.http.services) {
 		serviceName = name
-		service, _ := cfg.http.services[name].(map[string]interface{})
+		service := asObject(cfg.http.services[name])
 		if err := setHTTPServer(service, svc); err != nil {
 			return fmt.Errorf("service %q in labels: %v", name, err)
 		}
@@ -218,9 +244,9 @@ func completeHTTP(cfg *labelledConfig, inst instance, svc StouterService) error 
 	}
 
 	for _, name := range sortedObjectKeys(cfg.http.routers) {
-		router, _ := cfg.http.routers[name].(map[string]interface{})
+		router := asObject(cfg.http.routers[name])
 		usesDefaultRule := false
-		if rule, _ := router["rule"].(string); rule == "" {
+		if rule := asString(router["rule"]); rule == "" {
 			rule, err := defaultRule(inst, svc)
 			if err != nil {
 				return err
@@ -254,7 +280,7 @@ func completeTCP(cfg *labelledConfig, inst instance, svc StouterService) error {
 	}
 	for _, name := range sortedObjectKeys(cfg.tcp.services) {
 		serviceName = name
-		service, _ := cfg.tcp.services[name].(map[string]interface{})
+		service := asObject(cfg.tcp.services[name])
 		server, err := firstServer(service)
 		if err != nil {
 			return fmt.Errorf("TCP service %q in labels: %v", name, err)
@@ -263,13 +289,13 @@ func completeTCP(cfg *labelledConfig, inst instance, svc StouterService) error {
 	}
 
 	for _, name := range sortedObjectKeys(cfg.tcp.routers) {
-		router, _ := cfg.tcp.routers[name].(map[string]interface{})
-		if rule, _ := router["rule"].(string); rule == "" {
+		router := asObject(cfg.tcp.routers[name])
+		if rule := asString(router["rule"]); rule == "" {
 			return fmt.Errorf("TCP router %q in labels: needs a `rule`, such as HostSNI(`*`)", name)
 		}
 		// No default for this one: on an entrypoint that serves HTTP, a rule
 		// for any connection would take over all of it.
-		if entryPoints, _ := router["entryPoints"].([]string); len(entryPoints) == 0 {
+		if entryPoints := asStrings(router["entryPoints"]); len(entryPoints) == 0 {
 			return fmt.Errorf("TCP router %q in labels: needs `entrypoints`", name)
 		}
 		if err := linkService(name, router, cfg.tcp.services, serviceName); err != nil {
@@ -284,7 +310,7 @@ func completeTCP(cfg *labelledConfig, inst instance, svc StouterService) error {
 
 // linkService points a router that names no service at the only one there is.
 func linkService(name string, router, services map[string]interface{}, only string) error {
-	if service, _ := router["service"].(string); service != "" {
+	if service := asString(router["service"]); service != "" {
 		return nil
 	}
 	if len(services) > 1 {
@@ -297,19 +323,19 @@ func linkService(name string, router, services map[string]interface{}, only stri
 // firstServer returns the server of a service from labels, which can have but
 // one, adding it if need be.
 func firstServer(service map[string]interface{}) (map[string]interface{}, error) {
-	lb, _ := service["loadBalancer"].(map[string]interface{})
+	lb := asObject(service["loadBalancer"])
 	if lb == nil {
 		return nil, fmt.Errorf("needs a loadbalancer")
 	}
-	servers, _ := lb["servers"].([]interface{})
+	servers := asList(lb["servers"])
 	if len(servers) == 0 {
 		servers = []interface{}{make(map[string]interface{})}
 		lb["servers"] = servers
 	}
-	server, _ := servers[0].(map[string]interface{})
+	server := asObject(servers[0])
 	// Stouter's address has only the service, and next to it on Traefik's
 	// machine are others.
-	if check, _ := lb["healthCheck"].(map[string]interface{}); check != nil {
+	if check := asObject(lb["healthCheck"]); check != nil {
 		if _, ok := check["port"]; ok {
 			return nil, fmt.Errorf("can't set the health check's port: only the service's own can be reached")
 		}
@@ -328,7 +354,7 @@ func setHTTPServer(service map[string]interface{}, svc StouterService) error {
 	if err != nil {
 		return err
 	}
-	scheme, _ := server["scheme"].(string)
+	scheme := asString(server["scheme"])
 	delete(server, "scheme")
 	url, err := serverURL(svc, scheme)
 	if err != nil {
@@ -396,18 +422,26 @@ func (s *builtService) defaults() []object {
 	return objects
 }
 
-// uses returns the services and middlewares that the service's labels refer
-// to, but for other providers'.
+// Things that labels can use but not define: they are other providers'.
+const (
+	kindTLSOptions = "TLS options"
+	kindTransport  = "servers transport"
+)
+
+// uses returns what the service's labels refer to, but for other providers'.
 func (s *builtService) uses() []object {
 	var used []object
 	add := func(kind string, value interface{}) {
-		names, _ := value.([]string)
-		if name, _ := value.(string); name != "" {
+		names := asStrings(value)
+		if name := asString(value); name != "" {
 			names = []string{name}
 		}
 		for _, name := range names {
 			if s.provider != "" {
 				name = strings.TrimSuffix(name, "@"+s.provider)
+			}
+			if kind == kindTLSOptions && name == "default" {
+				continue // Traefik's.
 			}
 			if name != "" && !strings.Contains(name, "@") {
 				used = append(used, object{kind, name})
@@ -418,9 +452,12 @@ func (s *builtService) uses() []object {
 		router := subObject(s.cfg.http.routers, name)
 		add("middleware", router["middlewares"])
 		add("service", router["service"])
+		add(kindTLSOptions, subObject(router, "tls")["options"])
 	}
 	for _, name := range sortedObjectKeys(s.cfg.http.services) {
-		add("middleware", subObject(s.cfg.http.services, name)["middlewares"])
+		service := subObject(s.cfg.http.services, name)
+		add("middleware", service["middlewares"])
+		add(kindTransport, subObject(service, "loadBalancer")["serversTransport"])
 	}
 	for _, name := range sortedObjectKeys(s.cfg.http.middlewares) {
 		middleware := subObject(s.cfg.http.middlewares, name)
@@ -431,6 +468,10 @@ func (s *builtService) uses() []object {
 		router := subObject(s.cfg.tcp.routers, name)
 		add("TCP middleware", router["middlewares"])
 		add("TCP service", router["service"])
+		add(kindTLSOptions, subObject(router, "tls")["options"])
+	}
+	for _, name := range sortedObjectKeys(s.cfg.tcp.services) {
+		add(kindTransport, subObject(subObject(s.cfg.tcp.services, name), "loadBalancer")["serversTransport"])
 	}
 	return used
 }
@@ -520,6 +561,8 @@ func dropConflicting(services []*builtService) []string {
 		}
 	}
 
+	dropCircular(services, drop)
+
 	// What uses something that isn't there goes, then what used that...
 	defined := make(map[object]int)
 	users := make(map[object][]*builtService)
@@ -539,7 +582,13 @@ func dropConflicting(services []*builtService) []string {
 			}
 		}
 	}
-	const missing = "its labels use the %s %q, which no service that is routed defines"
+	dropUser := func(s *builtService, o object) {
+		if o.kind == kindTLSOptions || o.kind == kindTransport {
+			drop(s, "its labels use the %s %q, which labels can't define: say whose it is, as in %s@file", o.kind, o.name, o.name)
+		} else {
+			drop(s, "its labels use the %s %q, which no service that is routed defines", o.kind, o.name)
+		}
+	}
 	var queue []*builtService
 	for _, s := range services {
 		if s.dropped {
@@ -548,7 +597,7 @@ func dropConflicting(services []*builtService) []string {
 		for _, o := range s.uses() {
 			users[o] = append(users[o], s)
 			if defined[o] == 0 && !s.dropped {
-				drop(s, missing, o.kind, o.name)
+				dropUser(s, o)
 				queue = append(queue, s)
 			}
 		}
@@ -563,7 +612,7 @@ func dropConflicting(services []*builtService) []string {
 			}
 			for _, s := range users[o] {
 				if !s.dropped {
-					drop(s, missing, o.kind, o.name)
+					dropUser(s, o)
 					queue = append(queue, s)
 				}
 			}
@@ -572,10 +621,70 @@ func dropConflicting(services []*builtService) []string {
 	return problems
 }
 
+// dropCircular drops the services that define a chain of middlewares that
+// contains itself, or one that contains such a chain: Traefik refuses those.
+func dropCircular(services []*builtService, drop func(*builtService, string, ...interface{})) {
+	open := make(map[string]int)        // Chain -> how many of its middlewares may be circular.
+	chains := make(map[string][]string) // Middleware -> the chains it is in.
+	for _, s := range services {
+		if s.dropped {
+			continue
+		}
+		for _, name := range sortedObjectKeys(s.cfg.http.middlewares) {
+			if _, ok := open[name]; ok {
+				continue // The same, of another service.
+			}
+			members := asStrings(subObject(subObject(s.cfg.http.middlewares, name), "chain")["middlewares"])
+			open[name] = len(members)
+			for _, member := range members {
+				if s.provider != "" {
+					member = strings.TrimSuffix(member, "@"+s.provider)
+				}
+				chains[member] = append(chains[member], name)
+			}
+		}
+	}
+
+	// Those not defined by labels, or in which nothing is open, aren't.
+	var closed []string
+	for member := range chains {
+		if _, ok := open[member]; !ok {
+			closed = append(closed, member)
+		}
+	}
+	for name, members := range open {
+		if members == 0 {
+			closed = append(closed, name)
+		}
+	}
+	for len(closed) > 0 {
+		member := closed[0]
+		closed = closed[1:]
+		for _, chain := range chains[member] {
+			open[chain]--
+			if open[chain] == 0 {
+				closed = append(closed, chain)
+			}
+		}
+	}
+
+	for _, s := range services {
+		if s.dropped {
+			continue
+		}
+		for _, name := range sortedObjectKeys(s.cfg.http.middlewares) {
+			if open[name] > 0 {
+				drop(s, "middleware %q in its labels is a chain that contains itself, or one that does", name)
+				break
+			}
+		}
+	}
+}
+
 // definitionJSON is a comparable form of what labels define. Of a service it
 // leaves out the servers: those that differ only in them are merged.
 func definitionJSON(obj interface{}) string {
-	m, _ := obj.(map[string]interface{})
+	m := asObject(obj)
 	if lb := subObject(m, "loadBalancer"); lb["servers"] != nil {
 		servers := lb["servers"]
 		delete(lb, "servers")
@@ -666,14 +775,14 @@ func mergeRouters(services []*builtService, kind string) map[string]interface{} 
 
 // addServers adds b's servers to a, a service that is otherwise the same.
 func addServers(a, b interface{}) {
-	serviceA, _ := a.(map[string]interface{})
-	serviceB, _ := b.(map[string]interface{})
+	serviceA := asObject(a)
+	serviceB := asObject(b)
 	lbA, lbB := subObject(serviceA, "loadBalancer"), subObject(serviceB, "loadBalancer")
 	if lbA == nil || lbB == nil {
 		return
 	}
-	serversA, _ := lbA["servers"].([]interface{})
-	serversB, _ := lbB["servers"].([]interface{})
+	serversA := asList(lbA["servers"])
+	serversB := asList(lbB["servers"])
 	merged := append([]interface{}(nil), serversA...)
 	for _, server := range serversB {
 		known := false
@@ -696,8 +805,46 @@ func toJSON(v interface{}) string {
 }
 
 func subObject(obj map[string]interface{}, key string) map[string]interface{} {
-	sub, _ := obj[key].(map[string]interface{})
-	return sub
+	return asObject(obj[key])
+}
+
+// These return v if it is of their type, or else nothing. Use them rather
+// than `x, _ := v.(T)`: in a loop, Yaegi (v0.16) leaves in x what it had the
+// last time around if v isn't a T.
+
+func asObject(v interface{}) map[string]interface{} {
+	if m, ok := v.(map[string]interface{}); ok {
+		return m
+	}
+	return nil
+}
+
+func asList(v interface{}) []interface{} {
+	if l, ok := v.([]interface{}); ok {
+		return l
+	}
+	return nil
+}
+
+func asStrings(v interface{}) []string {
+	if l, ok := v.([]string); ok {
+		return l
+	}
+	return nil
+}
+
+func asString(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func asInt(v interface{}) int64 {
+	if i, ok := v.(int64); ok {
+		return i
+	}
+	return 0
 }
 
 func sortedKeys(m map[string]string) []string {

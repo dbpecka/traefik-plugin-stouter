@@ -86,6 +86,7 @@ const (
 // of its own: too high a number (or for poolSize, a negative one) crashes it,
 // or stops it from applying any configuration.
 var labelLimits = map[string][2]int64{
+	"dynamic.RateLimit.average":               {0, 1000000000}, // More overflows, and divides by zero.
 	"dynamic.Redis.poolSize":                  {0, 1000},
 	"dynamic.Redis.minIdleConns":              {0, 1000},
 	"dynamic.Redis.maxActiveConns":            {0, 1000},
@@ -185,7 +186,7 @@ func decodeStruct(node *labelNode, typeName string, obj map[string]interface{}) 
 					return err
 				}
 				if limit, ok := labelLimits[typeName+"."+field.JSON]; ok {
-					if v, _ := obj[field.JSON].(int64); v < limit[0] || v > limit[1] {
+					if v := asInt(obj[field.JSON]); v < limit[0] || v > limit[1] {
 						return fmt.Errorf("label %s: must be from %d to %d", child.label(), limit[0], limit[1])
 					}
 				}
@@ -222,8 +223,8 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 			return needsChildren(node)
 		}
 		// One the parent has by default is added to, not replaced.
-		sub, ok := obj[field.JSON].(map[string]interface{})
-		if !ok {
+		sub := asObject(obj[field.JSON])
+		if sub == nil {
 			sub = newStruct(field.Type)
 			obj[field.JSON] = sub
 		}
@@ -335,6 +336,11 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 		values := strings.Split(node.value, ",")
 		for i := range values {
 			values[i] = strings.TrimSpace(values[i])
+			// Traefik would take a blank one for the name of one that isn't
+			// there, and drop the router.
+			if values[i] == "" && (field.JSON == "middlewares" || field.JSON == "entryPoints") {
+				return fmt.Errorf("label %s: %q has a blank name", node.label(), node.value)
+			}
 			if err := checkReference(node, field, values[i]); err != nil {
 				return err
 			}
@@ -449,7 +455,7 @@ func newStruct(typeName string) map[string]interface{} {
 func copyObject(obj map[string]interface{}) map[string]interface{} {
 	out := make(map[string]interface{}, len(obj))
 	for k, v := range obj {
-		if sub, ok := v.(map[string]interface{}); ok {
+		if sub := asObject(v); sub != nil {
 			out[k] = copyObject(sub)
 		} else {
 			out[k] = v // Defaults hold no lists that are changed in place.

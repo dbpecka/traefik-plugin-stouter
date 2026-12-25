@@ -878,3 +878,60 @@ func TestSameDefaultName(t *testing.T) {
 	}
 	expectProblem(t, problems, `service "b-c": not routed`, `instance "a-b": service "c"`)
 }
+
+// Mistakes that Traefik would drop only the router for.
+func TestBrokenMiddlewares(t *testing.T) {
+	inst := labelInstance(t, "home")
+	inst.provider = "plugin-stouter"
+	m, router := "traefik.http.middlewares.", "traefik.http.routers.r."
+	for _, c := range []struct {
+		problem string
+		meta    map[string]string
+	}{
+		{"blank", map[string]string{router + "middlewares": "x@file,"}},
+		{"blank", map[string]string{router + "middlewares": " "}},
+		{"blank", map[string]string{router + "entrypoints": "web,,b"}},
+		{"blank", map[string]string{m + "c.chain.middlewares": "x@file,,y@file"}},
+		{"blank", map[string]string{"traefik.tcp.routers.r.middlewares": "x@file,"}},
+		{"contains itself", map[string]string{m + "c.chain.middlewares": "x@file,c"}},
+		{"contains itself", map[string]string{m + "c.chain.middlewares": "c@plugin-stouter"}},
+		{"contains itself", map[string]string{m + "c.chain.middlewares": "d", m + "d.chain.middlewares": "e", m + "e.chain.middlewares": "d"}},
+		{"one type, not 2", map[string]string{m + "a.basicauth.users": "u:p", m + "a.headers.framedeny": "true"}},
+		{"one type, not 2", map[string]string{m + "a.plugin.p.x": "1", m + "a.plugin.q.x": "1"}},
+		{"one type, not 0", map[string]string{m + "a.compress": "false"}},
+		{"one type, not 2", map[string]string{"traefik.tcp.middlewares.a.inflightconn.amount": "1", "traefik.tcp.middlewares.a.ipallowlist.sourcerange": "::1"}},
+		{"o@file", map[string]string{router + "tls.options": "o"}},
+		{"t@file", map[string]string{"traefik.http.services.s.loadbalancer.serverstransport": "t"}},
+		{"t@file", map[string]string{"traefik.tcp.services.s.loadbalancer.serverstransport": "t"}},
+		{"from 0 to 1000000000", map[string]string{m + "a.ratelimit.average": "33831688342692755", m + "a.ratelimit.period": "1ns"}},
+	} {
+		got, problems := build(t, inst, svcWith("a", "h:1", c.meta))
+		if len(got["routers"])+len(got["services"])+len(got["middlewares"]) != 0 || len(problems) != 1 {
+			t.Errorf("%v: %v %v", c.meta, got, problems)
+		}
+		expectProblem(t, problems, "not routed", c.problem)
+	}
+	got, problems := build(t, inst, svcWith("a", "h:1", map[string]string{
+		m + "c.chain.middlewares": "d,e,e", m + "d.chain.middlewares": "e@plugin-stouter", m + "e.compress": "true",
+		router + "middlewares": "c", router + "tls.options": "default", m + "p.plugin.p.x": "1", m + "p.plugin.p.y": "2",
+	}))
+	if len(problems) != 0 || len(got["middlewares"]) != 4 {
+		t.Errorf("%v %v", got, problems)
+	}
+}
+
+// Whether a later router lacks what an earlier one has. (tools/conformance
+// checks this in Yaegi, which got it wrong.)
+func TestLaterRouterLacks(t *testing.T) {
+	inst := labelInstance(t, "home")
+	got, problems := build(t, inst, svcWith("a", "h:1", map[string]string{
+		"traefik.http.routers.a.rule": "Host(`x`)", "traefik.http.routers.b.priority": "1",
+	}))
+	if len(problems) != 0 || !strings.Contains(got["routers"]["b"], `"rule":"Host(`) {
+		t.Errorf("%v %v", got, problems)
+	}
+	_, problems = build(t, inst, svcWith("a", "h:1", map[string]string{
+		"traefik.tcp.routers.a.rule": "HostSNI(`*`)", "traefik.tcp.routers.a.entrypoints": "t", "traefik.tcp.routers.b.rule": "HostSNI(`*`)",
+	}))
+	expectProblem(t, problems, "not routed", `"b"`, "needs `entrypoints`")
+}
