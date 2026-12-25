@@ -426,3 +426,19 @@ func TestNothingRouted(t *testing.T) {
 		})
 	}
 }
+
+// The plugin must know its own name in Traefik to tell its middlewares from
+// other providers'.
+func TestReferenceToItself(t *testing.T) {
+	for _, runtime := range []string{plugins.YaegiV1, plugins.YaegiV2} {
+		t.Run(runtime, func(t *testing.T) {
+			got := runPlugin(t, runtime, []service{
+				{Name: "a", Address: address, Meta: map[string]string{"traefik.http.routers.a.middlewares": "gone@plugin-stouter"}},
+				{Name: "b", Address: address, Meta: map[string]string{"traefik.http.routers.b.middlewares": "gone@file"}},
+			}, nil)
+			if len(got.HTTP.Routers) != 1 || got.HTTP.Routers["b"] == nil {
+				t.Errorf("routers: %v", got.HTTP.Routers)
+			}
+		})
+	}
+}

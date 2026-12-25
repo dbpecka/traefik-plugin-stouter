@@ -846,6 +846,35 @@ func TestQuotesInHostnames(t *testing.T) {
 		if len(got["routers"]) != 0 {
 			t.Errorf("%v", got)
 		}
-		expectProblem(t, problems, "not routed", "can't be a hostname")
+		expectProblem(t, problems, "not routed", "can't be in a rule")
 	}
+}
+
+// NAME@plugin-stouter is the same as NAME.
+func TestReferencesToOwnProvider(t *testing.T) {
+	inst := labelInstance(t, "home")
+	inst.provider = "plugin-stouter"
+	meta := map[string]string{"traefik.http.routers.r.middlewares": "m@plugin-stouter"}
+	got, problems := build(t, inst, svcWith("a", "h:1", meta))
+	if len(got["routers"]) != 0 {
+		t.Errorf("%v", got)
+	}
+	expectProblem(t, problems, "not routed", `"m", which no service that is routed defines`)
+
+	got, problems = build(t, inst, svcWith("a", "h:1", meta), svcWith("b", "h:2", map[string]string{"traefik.http.middlewares.m.addprefix.prefix": "/x"}))
+	if len(problems) != 0 || !strings.Contains(got["routers"]["r"], "m@plugin-stouter") {
+		t.Errorf("%v %v", got, problems)
+	}
+}
+
+// Two instances' names can make one of two services' default names.
+func TestSameDefaultName(t *testing.T) {
+	a, ab := labelInstance(t, "a"), labelInstance(t, "a-b")
+	got, problems := parse(t, buildDynamicConfig([]instance{a, ab}, map[string][]StouterService{
+		"a": {svcWith("b-c", "h:1", nil), svcWith("x", "h:3", nil)}, "a-b": {svcWith("c", "h:2", nil)},
+	}))
+	if len(got["routers"]) != 1 || got["routers"]["stouter-a-x"] == "" || len(problems) != 2 {
+		t.Errorf("%v %v", got, problems)
+	}
+	expectProblem(t, problems, `service "b-c": not routed`, `instance "a-b": service "c"`)
 }

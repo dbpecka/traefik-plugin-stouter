@@ -183,6 +183,7 @@ type Server struct {
 
 // instance is the compiled runtime form of an InstanceConfig.
 type instance struct {
+	provider      string // The plugin's name in Traefik, such as plugin-stouter.
 	name          string
 	endpoint      string
 	ruleTpl       *template.Template
@@ -254,6 +255,7 @@ func New(_ context.Context, config *Config, name string) (*Provider, error) {
 		}
 
 		instances[i] = instance{
+			provider:      name,
 			name:          ic.Name,
 			endpoint:      ic.Endpoint,
 			ruleTpl:       tpl,
@@ -434,7 +436,9 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 				problems = append(problems, fmt.Sprintf("%s: label %s isn't supported: ignored", origin, name))
 			}
 			if cfg != nil {
-				built = append(built, &builtService{instance: inst.name, origin: origin, key: defaultKey(inst, svc), cfg: cfg})
+				built = append(built, &builtService{
+					provider: inst.provider, instance: inst.name, origin: origin, key: defaultKey(inst, svc), cfg: cfg,
+				})
 			}
 		}
 	}
@@ -514,9 +518,13 @@ func defaultKey(inst instance, svc StouterService) string {
 // instance's template says.
 func defaultRule(inst instance, svc StouterService) (string, error) {
 	// A quote in one would end the rule's string, and make the rest a rule.
-	for _, name := range append([]string{svc.Name}, svc.Domains...) {
+	names := svc.Domains
+	if len(names) == 0 {
+		names = []string{svc.Name}
+	}
+	for _, name := range names {
 		if strings.ContainsAny(name, "`\"\\") {
-			return "", fmt.Errorf("%q can't be a hostname", name)
+			return "", fmt.Errorf("%q can't be in a rule", name)
 		}
 	}
 	if len(svc.Domains) > 0 {

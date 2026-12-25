@@ -162,6 +162,8 @@ It also goes for a service whose labels use a middleware or service (without an 
 
 Other services aren't affected, unless they use what the service defined.
 
+**What only Traefik can tell is not covered**: a mistake in a rule or in a setting's value (`PathPrefx(...)`, an invalid IP range), or an `@file` middleware or an entrypoint that doesn't exist. Traefik then drops just that router, and logs why. So don't let a service have a protected router for `/admin` beside an open one for the rest, unless the backend protects `/admin` too: requests for it would reach the open one.
+
 Labels that turn something on or off (`tls=true`, `compress=true`) take only `true` or `false`, where Traefik's Docker provider takes anything but `true` for `false`.
 
 ### Security

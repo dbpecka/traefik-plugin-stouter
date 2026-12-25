@@ -350,6 +350,7 @@ func setHTTPServer(service map[string]interface{}, svc StouterService) error {
 
 // builtService is a service to be routed, and what is to be routed for it.
 type builtService struct {
+	provider string // The plugin's name in Traefik.
 	instance string
 	origin   string // For messages.
 	key      string // The name of its default router and service.
@@ -405,6 +406,9 @@ func (s *builtService) uses() []object {
 			names = []string{name}
 		}
 		for _, name := range names {
+			if s.provider != "" {
+				name = strings.TrimSuffix(name, "@"+s.provider)
+			}
 			if name != "" && !strings.Contains(name, "@") {
 				used = append(used, object{kind, name})
 			}
@@ -444,7 +448,17 @@ func dropConflicting(services []*builtService) []string {
 	defaults := make(map[object]*builtService)
 	for _, s := range services {
 		for _, o := range s.defaults() {
-			defaults[o] = s
+			owner := defaults[o]
+			if owner == nil {
+				defaults[o] = s
+				continue
+			}
+			// Service b-c of instance a, and c of a-b.
+			for _, pair := range [][]*builtService{{owner, s}, {s, owner}} {
+				if !pair[0].dropped {
+					drop(pair[0], "%s is named %s too", pair[1].origin, s.key)
+				}
+			}
 		}
 	}
 	for _, s := range services {
