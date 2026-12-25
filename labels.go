@@ -3,7 +3,6 @@ package traefik_plugin_stouter
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -59,10 +58,39 @@ func loadLabelSchema() map[string]schemaType {
 
 // labelNode is one element of the label names, such as `routers`.
 type labelNode struct {
-	label    string // The (first) label's name up to here, for errors.
+	parent   *labelNode
 	name     string
 	value    string
 	children []*labelNode
+}
+
+// label is the label's name up to here, for errors.
+func (n *labelNode) label() string {
+	if n.parent == nil {
+		return n.name
+	}
+	if strings.HasPrefix(n.name, "[") {
+		return n.parent.label() + n.name
+	}
+	return n.parent.label() + "." + n.name
+}
+
+// Limits on a service's labels, far above what any needs, as whoever writes
+// them shouldn't be able to keep Traefik busy or fill its memory.
+const (
+	maxLabels      = 1000
+	maxLabelLength = 1000 // Of its name.
+)
+
+// labelLimits are the settings Traefik allocates memory by, without a limit
+// of its own: too high a number (or for poolSize, a negative one) crashes it,
+// or stops it from applying any configuration.
+var labelLimits = map[string][2]int64{
+	"dynamic.Redis.poolSize":                  {0, 1000},
+	"dynamic.Redis.minIdleConns":              {0, 1000},
+	"dynamic.Redis.maxActiveConns":            {0, 1000},
+	"dynamic.ForwardAuth.maxBodySize":         {-1, 64 << 20}, // -1 is any size.
+	"dynamic.ForwardAuth.maxResponseBodySize": {-1, 64 << 20},
 }
 
 // isRoutingLabel tells whether a meta key is an HTTP or TCP label.
@@ -75,14 +103,14 @@ func isRoutingLabel(key string) bool {
 // configuration, as the object its JSON form is. In it, a struct that a label
 // turned off (tls=false) is nil.
 func decodeLabels(labels map[string]string) (map[string]interface{}, error) {
-	keys := make([]string, 0, len(labels))
-	for key := range labels {
-		keys = append(keys, key)
+	if len(labels) > maxLabels {
+		return nil, fmt.Errorf("has more than %d labels", maxLabels)
 	}
-	sort.Strings(keys)
-
-	root := &labelNode{label: labelRoot, name: labelRoot}
-	for _, key := range keys {
+	root := &labelNode{name: labelRoot}
+	for _, key := range sortedKeys(labels) {
+		if len(key) > maxLabelLength {
+			return nil, fmt.Errorf("label %s...: is longer than %d characters", key[:60], maxLabelLength)
+		}
 		parts, err := splitLabel(key)
 		if err != nil {
 			return nil, err
@@ -137,11 +165,7 @@ func (n *labelNode) child(name string) *labelNode {
 			return c
 		}
 	}
-	sep := "."
-	if strings.HasPrefix(name, "[") {
-		sep = ""
-	}
-	c := &labelNode{label: n.label + sep + name, name: name}
+	c := &labelNode{parent: n, name: name}
 	n.children = append(n.children, c)
 	return c
 }
@@ -160,12 +184,17 @@ func decodeStruct(node *labelNode, typeName string, obj map[string]interface{}) 
 				if err := decodeField(child, field, obj); err != nil {
 					return err
 				}
+				if limit, ok := labelLimits[typeName+"."+field.JSON]; ok {
+					if v, _ := obj[field.JSON].(int64); v < limit[0] || v > limit[1] {
+						return fmt.Errorf("label %s: must be from %d to %d", child.label(), limit[0], limit[1])
+					}
+				}
 				found = true
 				break
 			}
 		}
 		if !found {
-			return fmt.Errorf("label %s: Traefik has no such setting, or doesn't let labels set it", child.label)
+			return fmt.Errorf("label %s: Traefik has no such setting, or doesn't let labels set it", child.label())
 		}
 	}
 	return nil
@@ -180,7 +209,7 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 			// turn off the TLS that a router has by default.
 			on, err := strconv.ParseBool(node.value)
 			if err != nil {
-				return fmt.Errorf("label %s: %q isn't true or false", node.label, node.value)
+				return fmt.Errorf("label %s: %q isn't true or false", node.label(), node.value)
 			}
 			if !on {
 				if _, ok := obj[field.JSON]; !ok {
@@ -212,7 +241,7 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 			// Traefik reads what follows an @ as the provider, and looks up
 			// what a router x@internal refers to among its own services.
 			if strings.Contains(child.name, "@") {
-				return fmt.Errorf("label %s: a name can't have an @", child.label)
+				return fmt.Errorf("label %s: a name can't have an @", child.label())
 			}
 			sub := newStruct(field.Type)
 			if err := decodeStruct(child, field.Type, sub); err != nil {
@@ -230,7 +259,7 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 		list := make([]interface{}, 0, len(node.children))
 		for _, child := range node.children {
 			if !strings.HasPrefix(child.name, "[") {
-				return fmt.Errorf("label %s: %s is a list: write %s[0].%s", child.label, node.name, node.name, child.name)
+				return fmt.Errorf("label %s: %s is a list: write %s[0].%s", child.label(), node.name, node.name, child.name)
 			}
 			if len(child.children) == 0 {
 				return needsChildren(child)
@@ -298,7 +327,7 @@ func decodeField(node *labelNode, field schemaField, obj map[string]interface{})
 
 	case "stringList":
 		if len(node.children) > 0 {
-			return fmt.Errorf("label %s: %s is a comma-separated list", node.children[0].label, node.name)
+			return fmt.Errorf("label %s: %s is a comma-separated list", node.children[0].label(), node.name)
 		}
 		if node.value == "" {
 			return nil
@@ -331,7 +360,7 @@ func checkReference(node *labelNode, field schemaField, value string) error {
 	switch field.JSON {
 	case "service", "middlewares", "serversTransport":
 		if strings.Contains(strings.ToLower(value), "@internal") {
-			return fmt.Errorf("label %s: %s is Traefik's own, which labels can't refer to", node.label, value)
+			return fmt.Errorf("label %s: %s is Traefik's own, which labels can't refer to", node.label(), value)
 		}
 	}
 	return nil
@@ -339,7 +368,7 @@ func checkReference(node *labelNode, field schemaField, value string) error {
 
 func decodeScalar(node *labelNode, kind string) (interface{}, error) {
 	if len(node.children) > 0 {
-		return nil, fmt.Errorf("label %s: %s has no settings of its own", node.children[0].label, node.name)
+		return nil, fmt.Errorf("label %s: %s has no settings of its own", node.children[0].label(), node.name)
 	}
 	switch kind {
 	case "string":
@@ -347,7 +376,7 @@ func decodeScalar(node *labelNode, kind string) (interface{}, error) {
 	case "bool":
 		v, err := strconv.ParseBool(node.value)
 		if err != nil {
-			return nil, fmt.Errorf("label %s: %q isn't true or false", node.label, node.value)
+			return nil, fmt.Errorf("label %s: %q isn't true or false", node.label(), node.value)
 		}
 		return v, nil
 	case "int", "int64":
@@ -359,7 +388,7 @@ func decodeScalar(node *labelNode, kind string) (interface{}, error) {
 		}
 		v, err := strconv.ParseInt(node.value, 10, bits)
 		if err != nil {
-			return nil, fmt.Errorf("label %s: %q isn't a whole number, or is too big", node.label, node.value)
+			return nil, fmt.Errorf("label %s: %q isn't a whole number, or is too big", node.label(), node.value)
 		}
 		return v, nil
 	case "duration":
@@ -369,15 +398,15 @@ func decodeScalar(node *labelNode, kind string) (interface{}, error) {
 		}
 		v, err := time.ParseDuration(node.value)
 		if err != nil {
-			return nil, fmt.Errorf("label %s: %q isn't a duration, such as 10s", node.label, node.value)
+			return nil, fmt.Errorf("label %s: %q isn't a duration, such as 10s", node.label(), node.value)
 		}
 		return v.String(), nil
 	}
-	return nil, fmt.Errorf("label %s: unknown kind %q in the schema", node.label, kind)
+	return nil, fmt.Errorf("label %s: unknown kind %q in the schema", node.label(), kind)
 }
 
 func needsChildren(node *labelNode) error {
-	return fmt.Errorf("label %s: needs settings under it", node.label)
+	return fmt.Errorf("label %s: needs settings under it", node.label())
 }
 
 // joinStrings adds the values under node to m, keyed by their names from

@@ -93,30 +93,32 @@ func serviceEnabled(inst instance, svc StouterService) (bool, error) {
 	return enabled, nil
 }
 
+// ignoredLabels are the parts of `traefik.` that Traefik's Docker provider
+// knows and the plugin doesn't.
+var ignoredLabels = map[string]bool{"udp": true, "docker": true, "swarm": true}
+
 // routingLabels returns the service's HTTP and TCP labels, and the names of
-// those under `traefik.` that the plugin doesn't know. One that must have been
-// meant for it (traefik.https.routers..., traefik.enabled) is an error, as for
-// Traefik's Docker provider.
+// those that the plugin leaves to Traefik's other providers. Any other label
+// (traefik.https.routers..., traefik.enabled) is an error, as it must have
+// been meant for the plugin.
 func routingLabels(meta map[string]string) (map[string]string, []string, error) {
 	labels := make(map[string]string)
-	var unknown []string
+	var ignored []string
 	for _, key := range sortedKeys(meta) {
-		lower := strings.ToLower(strings.TrimSpace(key))
 		if isRoutingLabel(key) {
 			labels[key] = meta[key]
 			continue
 		}
-		if key == metaSchemeKey || strings.EqualFold(key, enableKey) || !strings.HasPrefix(lower, labelRoot+".") {
+		lower := strings.ToLower(strings.TrimSpace(key))
+		if strings.EqualFold(key, metaSchemeKey) || strings.EqualFold(key, enableKey) || !strings.HasPrefix(lower, labelRoot+".") {
 			continue
 		}
-		for _, known := range []string{enableKey, labelRoot + ".http", labelRoot + ".tcp"} {
-			if strings.HasPrefix(lower, known) {
-				return nil, nil, fmt.Errorf("label %q: no such label: is it misspelt?", key)
-			}
+		if !ignoredLabels[strings.Split(lower, ".")[1]] {
+			return nil, nil, fmt.Errorf("label %q: no such label: is it misspelt?", key)
 		}
-		unknown = append(unknown, key)
+		ignored = append(ignored, key)
 	}
-	return labels, unknown, nil
+	return labels, ignored, nil
 }
 
 // protocolConfig is what a service's labels define for HTTP or for TCP.
@@ -305,6 +307,13 @@ func firstServer(service map[string]interface{}) (map[string]interface{}, error)
 		lb["servers"] = servers
 	}
 	server, _ := servers[0].(map[string]interface{})
+	// Stouter's address has only the service, and next to it on Traefik's
+	// machine are others.
+	if check, _ := lb["healthCheck"].(map[string]interface{}); check != nil {
+		if _, ok := check["port"]; ok {
+			return nil, fmt.Errorf("can't set the health check's port: only the service's own can be reached")
+		}
+	}
 	for _, name := range []string{"url", "port"} {
 		if _, ok := server[name]; ok {
 			return nil, fmt.Errorf("can't set the server's %s, which stouter assigns", name)
@@ -333,172 +342,343 @@ func setHTTPServer(service map[string]interface{}, svc StouterService) error {
 // Merging
 // ---------------------------------------------------------------------------
 
-// labelledObjects collects the routers, services or middlewares that labels
-// define, by name. Names are as the labels give them, so any service can use
-// another's middleware, and two can clash.
-type labelledObjects struct {
-	kind    string // `router`, `TCP router`, ...
-	objects map[string]interface{}
-	origins map[string]string // Name -> the service whose labels define it.
-	clashed map[string]bool
-}
+// Names are as the labels give them, so any service can use another's
+// middleware, and two can clash. A service is routed only if all that its
+// labels define is its own, and all that they use is there. Without that,
+// Traefik would drop just the router concerned, and what it protected (say
+// /admin, with authentication) could be reached by another that matches.
 
-func newLabelledObjects(kind string) *labelledObjects {
-	return &labelledObjects{
-		kind:    kind,
-		objects: make(map[string]interface{}),
-		origins: make(map[string]string),
-		clashed: make(map[string]bool),
-	}
-}
-
-// add adds the objects of one service, and returns any problems. One defined
-// twice the same is kept, and services alike but for their servers become one
-// with the servers of both; one defined in two ways is dropped, as neither can
-// be told to be right.
-func (l *labelledObjects) add(origin string, objects map[string]interface{}) []string {
-	var problems []string
-	for _, name := range sortedObjectKeys(objects) {
-		obj := objects[name]
-		if l.clashed[name] {
-			problems = append(problems, fmt.Sprintf("%s: %s %q is defined differently elsewhere: ignored", origin, l.kind, name))
-			continue
-		}
-		existing, ok := l.objects[name]
-		if !ok {
-			l.objects[name] = obj
-			l.origins[name] = origin
-			continue
-		}
-		if sameJSON(existing, obj) || (strings.HasSuffix(l.kind, "service") && mergeServers(existing, obj)) {
-			continue
-		}
-		problems = append(problems, fmt.Sprintf("%s: %s %q is defined differently by %s: ignoring both", origin, l.kind, name, l.origins[name]))
-		l.clashed[name] = true
-		delete(l.objects, name)
-	}
-	return problems
-}
-
-// dropTaken drops what has the name of another service's default, which labels
-// can't replace, and returns the problems.
-func (l *labelledObjects) dropTaken(isDefault func(name string) bool) []string {
-	var problems []string
-	for _, name := range sortedObjectKeys(l.objects) {
-		if isDefault(name) {
-			problems = append(problems, fmt.Sprintf("%s: %s %q is another service's: ignored", l.origins[name], l.kind, name))
-			delete(l.objects, name)
-		}
-	}
-	return problems
-}
-
-// instanceRouters are the routers that the labels of one instance's services
-// define.
-type instanceRouters struct {
+// builtService is a service to be routed, and what is to be routed for it.
+type builtService struct {
 	instance string
-	routers  *labelledObjects
+	origin   string // For messages.
+	key      string // The name of its default router and service.
+	cfg      *labelledConfig
+	dropped  bool
 }
 
-// addRouters adds the routers of all instances. A service seen by several
+// object is a router, service or middleware that labels define or use.
+type object struct {
+	kind string // `router`, `TCP router`, ...
+	name string
+}
+
+// labelledKind is all those of one kind that a service's labels define.
+type labelledKind struct {
+	kind    string
+	objects map[string]interface{}
+}
+
+func (s *builtService) labelled() []labelledKind {
+	return []labelledKind{
+		{"router", s.cfg.http.routers},
+		{"service", s.cfg.http.services},
+		{"middleware", s.cfg.http.middlewares},
+		{"TCP router", s.cfg.tcp.routers},
+		{"TCP service", s.cfg.tcp.services},
+		{"TCP middleware", s.cfg.tcp.middlewares},
+	}
+}
+
+// defaults returns what the service has by default, not by labels.
+func (s *builtService) defaults() []object {
+	var objects []object
+	if s.cfg.defaultRouter != nil {
+		objects = append(objects, object{"router", s.key})
+	}
+	if s.cfg.defaultService != nil {
+		objects = append(objects, object{"service", s.key})
+	}
+	if s.cfg.defaultTCPService != nil {
+		objects = append(objects, object{"TCP service", s.key})
+	}
+	return objects
+}
+
+// uses returns the services and middlewares that the service's labels refer
+// to, but for other providers'.
+func (s *builtService) uses() []object {
+	var used []object
+	add := func(kind string, value interface{}) {
+		names, _ := value.([]string)
+		if name, _ := value.(string); name != "" {
+			names = []string{name}
+		}
+		for _, name := range names {
+			if name != "" && !strings.Contains(name, "@") {
+				used = append(used, object{kind, name})
+			}
+		}
+	}
+	for _, name := range sortedObjectKeys(s.cfg.http.routers) {
+		router := subObject(s.cfg.http.routers, name)
+		add("middleware", router["middlewares"])
+		add("service", router["service"])
+	}
+	for _, name := range sortedObjectKeys(s.cfg.http.services) {
+		add("middleware", subObject(s.cfg.http.services, name)["middlewares"])
+	}
+	for _, name := range sortedObjectKeys(s.cfg.http.middlewares) {
+		middleware := subObject(s.cfg.http.middlewares, name)
+		add("middleware", subObject(middleware, "chain")["middlewares"])
+		add("service", subObject(middleware, "errors")["service"])
+	}
+	for _, name := range sortedObjectKeys(s.cfg.tcp.routers) {
+		router := subObject(s.cfg.tcp.routers, name)
+		add("TCP middleware", router["middlewares"])
+		add("TCP service", router["service"])
+	}
+	return used
+}
+
+// dropConflicting marks the services that can't be routed beside the others
+// as dropped, and returns why.
+func dropConflicting(services []*builtService) []string {
+	var problems []string
+	drop := func(s *builtService, format string, args ...interface{}) {
+		s.dropped = true
+		problems = append(problems, fmt.Sprintf("%s: not routed: %s", s.origin, fmt.Sprintf(format, args...)))
+	}
+
+	// Labels can't replace what another service has by default.
+	defaults := make(map[object]*builtService)
+	for _, s := range services {
+		for _, o := range s.defaults() {
+			defaults[o] = s
+		}
+	}
+	for _, s := range services {
+		for _, of := range s.labelled() {
+			for _, name := range sortedObjectKeys(of.objects) {
+				if owner := defaults[object{of.kind, name}]; owner != nil && owner != s && !s.dropped {
+					drop(s, "%s %q in its labels is another service's", of.kind, name)
+				}
+			}
+		}
+	}
+
+	// One defined in two ways: neither can be told to be right. Not so for
+	// routers of two instances (see mergeRouters).
+	type definition struct {
+		json string
+		by   *builtService
+	}
+	scoped := func(s *builtService, kind, name string) object {
+		if strings.HasSuffix(kind, "router") {
+			return object{kind + " of " + s.instance, name}
+		}
+		return object{kind, name}
+	}
+	first := make(map[object]definition)
+	other := make(map[object]definition) // The first that isn't like it.
+	for _, s := range services {
+		if s.dropped {
+			continue
+		}
+		for _, of := range s.labelled() {
+			for name, obj := range of.objects {
+				o := scoped(s, of.kind, name)
+				d := definition{definitionJSON(obj), s}
+				if known, ok := first[o]; !ok {
+					first[o] = d
+				} else if _, ok := other[o]; !ok && known.json != d.json {
+					other[o] = d
+				}
+			}
+		}
+	}
+	for _, s := range services {
+		if s.dropped {
+			continue
+		}
+		for _, of := range s.labelled() {
+			for _, name := range sortedObjectKeys(of.objects) {
+				o := scoped(s, of.kind, name)
+				clash, ok := other[o]
+				if !ok || s.dropped {
+					continue
+				}
+				if first[o].json != definitionJSON(of.objects[name]) {
+					clash = first[o]
+				}
+				drop(s, "%s %q in its labels is defined differently by %s", of.kind, name, clash.by.origin)
+			}
+		}
+	}
+
+	// What uses something that isn't there goes, then what used that...
+	defined := make(map[object]int)
+	users := make(map[object][]*builtService)
+	definitions := func(s *builtService) []object {
+		objects := s.defaults()
+		for _, of := range s.labelled() {
+			for _, name := range sortedObjectKeys(of.objects) {
+				objects = append(objects, object{of.kind, name})
+			}
+		}
+		return objects
+	}
+	for _, s := range services {
+		if !s.dropped {
+			for _, o := range definitions(s) {
+				defined[o]++
+			}
+		}
+	}
+	const missing = "its labels use the %s %q, which no service that is routed defines"
+	var queue []*builtService
+	for _, s := range services {
+		if s.dropped {
+			continue
+		}
+		for _, o := range s.uses() {
+			users[o] = append(users[o], s)
+			if defined[o] == 0 && !s.dropped {
+				drop(s, missing, o.kind, o.name)
+				queue = append(queue, s)
+			}
+		}
+	}
+	for len(queue) > 0 {
+		gone := queue[0]
+		queue = queue[1:]
+		for _, o := range definitions(gone) {
+			defined[o]--
+			if defined[o] > 0 {
+				continue
+			}
+			for _, s := range users[o] {
+				if !s.dropped {
+					drop(s, missing, o.kind, o.name)
+					queue = append(queue, s)
+				}
+			}
+		}
+	}
+	return problems
+}
+
+// definitionJSON is a comparable form of what labels define. Of a service it
+// leaves out the servers: those that differ only in them are merged.
+func definitionJSON(obj interface{}) string {
+	m, _ := obj.(map[string]interface{})
+	if lb := subObject(m, "loadBalancer"); lb["servers"] != nil {
+		servers := lb["servers"]
+		delete(lb, "servers")
+		defer func() { lb["servers"] = servers }()
+	}
+	return toJSON(obj)
+}
+
+// mergeObjects merges what the services' labels define of one kind, by name.
+// Those of one name are alike (see dropConflicting), but for the servers.
+func mergeObjects(services []*builtService, kind string) map[string]interface{} {
+	merged := make(map[string]interface{})
+	for _, s := range services {
+		for _, of := range s.labelled() {
+			if s.dropped || of.kind != kind {
+				continue
+			}
+			for name, obj := range of.objects {
+				if existing, ok := merged[name]; ok {
+					addServers(existing, obj)
+				} else {
+					merged[name] = obj
+				}
+			}
+		}
+	}
+	return merged
+}
+
+// mergeRouters is mergeObjects for routers. A service seen by several
 // instances has the same labels in each, but what they leave out (the
 // service, the rule...) is each instance's own. Such routers are all kept, as
 // NAME-INSTANCE: nothing refers to a router by its name.
-func (l *labelledObjects) addRouters(instances []instanceRouters) []string {
-	first := make(map[string]interface{})
+func mergeRouters(services []*builtService, kind string) map[string]interface{} {
+	first := make(map[string]string)
 	differ := make(map[string]bool)
-	for _, inst := range instances {
-		for name, router := range inst.routers.objects {
-			if other, ok := first[name]; !ok {
-				first[name] = router
-			} else if !sameJSON(other, router) {
-				differ[name] = true
+	taken := make(map[string]bool)
+	for _, s := range services {
+		if s.dropped {
+			continue
+		}
+		for _, o := range s.defaults() {
+			taken[o.name] = true
+		}
+		for _, of := range s.labelled() {
+			if of.kind != kind {
+				continue
+			}
+			for name, router := range of.objects {
+				taken[name] = true
+				if known, ok := first[name]; !ok {
+					first[name] = toJSON(router)
+				} else if known != toJSON(router) {
+					differ[name] = true
+				}
 			}
 		}
 	}
 
-	var problems []string
-	for _, inst := range instances {
-		for _, name := range sortedObjectKeys(inst.routers.objects) {
-			unique := name
-			if differ[name] {
-				unique = name + "-" + inst.instance
+	merged := make(map[string]interface{})
+	renamed := make(map[object]string)
+	for _, s := range services {
+		for _, of := range s.labelled() {
+			if s.dropped || of.kind != kind {
+				continue
 			}
-			router := map[string]interface{}{unique: inst.routers.objects[name]}
-			problems = append(problems, l.add(inst.routers.origins[name], router)...)
+			for _, name := range sortedObjectKeys(of.objects) {
+				unique := name
+				if differ[name] {
+					// Two services of an instance may share a router.
+					id := object{s.instance, name}
+					if renamed[id] == "" {
+						unique = name + "-" + s.instance
+						for taken[unique] {
+							unique += "-" + s.instance
+						}
+						taken[unique] = true
+						renamed[id] = unique
+					}
+					unique = renamed[id]
+				}
+				merged[unique] = of.objects[name]
+			}
 		}
 	}
-	return problems
+	return merged
 }
 
-// labelledProtocol collects what labels define for HTTP or for TCP.
-type labelledProtocol struct {
-	routers, services, middlewares *labelledObjects
-}
-
-func newLabelledProtocol(kindPrefix string) *labelledProtocol {
-	return &labelledProtocol{
-		routers:     newLabelledObjects(kindPrefix + "router"),
-		services:    newLabelledObjects(kindPrefix + "service"),
-		middlewares: newLabelledObjects(kindPrefix + "middleware"),
-	}
-}
-
-// add adds what one service's labels define, but for the routers (see
-// addRouters).
-func (l *labelledProtocol) add(origin string, cfg protocolConfig) []string {
-	problems := l.services.add(origin, cfg.services)
-	return append(problems, l.middlewares.add(origin, cfg.middlewares)...)
-}
-
-// objects returns all of them by kind.
-func (l *labelledProtocol) objects() map[string]map[string]interface{} {
-	return map[string]map[string]interface{}{
-		"routers":     l.routers.objects,
-		"services":    l.services.objects,
-		"middlewares": l.middlewares.objects,
-	}
-}
-
-// mergeServers adds b's servers to a, if they are otherwise the same.
-func mergeServers(a, b interface{}) bool {
+// addServers adds b's servers to a, a service that is otherwise the same.
+func addServers(a, b interface{}) {
 	serviceA, _ := a.(map[string]interface{})
 	serviceB, _ := b.(map[string]interface{})
-	lbA, _ := serviceA["loadBalancer"].(map[string]interface{})
-	lbB, _ := serviceB["loadBalancer"].(map[string]interface{})
+	lbA, lbB := subObject(serviceA, "loadBalancer"), subObject(serviceB, "loadBalancer")
 	if lbA == nil || lbB == nil {
-		return false
+		return
 	}
 	serversA, _ := lbA["servers"].([]interface{})
 	serversB, _ := lbB["servers"].([]interface{})
-
-	delete(lbA, "servers")
-	delete(lbB, "servers")
-	same := sameJSON(a, b)
-	lbB["servers"] = serversB
-	if !same {
-		lbA["servers"] = serversA
-		return false
-	}
-
 	merged := append([]interface{}(nil), serversA...)
 	for _, server := range serversB {
 		known := false
 		for _, s := range serversA {
-			known = known || sameJSON(s, server)
+			known = known || toJSON(s) == toJSON(server)
 		}
 		if !known {
 			merged = append(merged, server)
 		}
 	}
 	lbA["servers"] = merged
-	return true
 }
 
-func sameJSON(a, b interface{}) bool {
-	ja, errA := json.Marshal(a)
-	jb, errB := json.Marshal(b)
-	return errA == nil && errB == nil && string(ja) == string(jb)
+func toJSON(v interface{}) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("error: %v", err)
+	}
+	return string(data)
 }
 
 func subObject(obj map[string]interface{}, key string) map[string]interface{} {

@@ -415,12 +415,7 @@ func fetchServices(client *http.Client, endpoint string) ([]StouterService, erro
 // two instances expose a service with the same name. What services' labels
 // name keeps the name they give it.
 func buildDynamicConfig(instances []instance, cache map[string][]StouterService) *DynConfig {
-	routers := make(map[string]*Router)
-	svcMap := make(map[string]*Service)
-	tcpDefaults := make(map[string]interface{}) // Services; there are no default routers.
-	labelledHTTP := newLabelledProtocol("")
-	labelledTCP := newLabelledProtocol("TCP ")
-	var httpRouters, tcpRouters []instanceRouters
+	var built []*builtService
 	var problems []string
 
 	for _, inst := range instances {
@@ -428,92 +423,86 @@ func buildDynamicConfig(instances []instance, cache map[string][]StouterService)
 		services := append([]StouterService(nil), cache[inst.name]...)
 		sort.Slice(services, func(i, j int) bool { return services[i].Name < services[j].Name })
 
-		http := newLabelledObjects("router")
-		tcp := newLabelledObjects("TCP router")
-		httpRouters = append(httpRouters, instanceRouters{inst.name, http})
-		tcpRouters = append(tcpRouters, instanceRouters{inst.name, tcp})
-
 		for _, svc := range services {
-			key := defaultKey(inst, svc)
 			origin := fmt.Sprintf("instance %q: service %q", inst.name, svc.Name)
-
-			enabled, err := serviceEnabled(inst, svc)
+			cfg, ignored, err := buildService(inst, svc)
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
 				continue
 			}
-			if !enabled {
-				continue
-			}
-
-			labels, unknown, err := routingLabels(svc.Meta)
-			if err != nil {
-				problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
-				continue
-			}
-			for _, name := range unknown {
+			for _, name := range ignored {
 				problems = append(problems, fmt.Sprintf("%s: label %s isn't supported: ignored", origin, name))
 			}
+			if cfg != nil {
+				built = append(built, &builtService{instance: inst.name, origin: origin, key: defaultKey(inst, svc), cfg: cfg})
+			}
+		}
+	}
+	problems = append(problems, dropConflicting(built)...)
 
-			if len(labels) == 0 {
-				router, err := defaultRouter(inst, svc)
-				if err != nil {
-					problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
-					continue
-				}
-				service, err := defaultService(svc)
-				if err != nil {
-					problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
-					continue
-				}
-				routers[key] = router
-				svcMap[key] = service
-				continue
-			}
-
-			cfg, err := buildLabelled(inst, svc, labels)
-			if err != nil {
-				problems = append(problems, fmt.Sprintf("%s: not routed: %v", origin, err))
-				continue
-			}
-			if cfg.defaultRouter != nil {
-				routers[key] = cfg.defaultRouter
-			}
-			if cfg.defaultService != nil {
-				svcMap[key] = cfg.defaultService
-			}
-			if cfg.defaultTCPService != nil {
-				tcpDefaults[key] = cfg.defaultTCPService
-			}
-			problems = append(problems, http.add(origin, cfg.http.routers)...)
-			problems = append(problems, tcp.add(origin, cfg.tcp.routers)...)
-			problems = append(problems, labelledHTTP.add(origin, cfg.http)...)
-			problems = append(problems, labelledTCP.add(origin, cfg.tcp)...)
+	routers := make(map[string]*Router)
+	services := make(map[string]*Service)
+	tcpServices := mergeObjects(built, "TCP service")
+	for _, s := range built {
+		if s.dropped {
+			continue
+		}
+		if s.cfg.defaultRouter != nil {
+			routers[s.key] = s.cfg.defaultRouter
+		}
+		if s.cfg.defaultService != nil {
+			services[s.key] = s.cfg.defaultService
+		}
+		if s.cfg.defaultTCPService != nil {
+			tcpServices[s.key] = s.cfg.defaultTCPService
 		}
 	}
 
-	problems = append(problems, labelledHTTP.routers.addRouters(httpRouters)...)
-	problems = append(problems, labelledTCP.routers.addRouters(tcpRouters)...)
-	problems = append(problems, labelledHTTP.routers.dropTaken(func(name string) bool { return routers[name] != nil })...)
-	problems = append(problems, labelledHTTP.services.dropTaken(func(name string) bool { return svcMap[name] != nil })...)
-	problems = append(problems, labelledTCP.services.dropTaken(func(name string) bool { return tcpDefaults[name] != nil })...)
-	for name, service := range tcpDefaults {
-		labelledTCP.services.objects[name] = service
-	}
-
 	cfg := &DynConfig{
-		HTTP: &HTTPConfig{
-			Routers:  routers,
-			Services: svcMap,
+		HTTP: &HTTPConfig{Routers: routers, Services: services},
+		labelled: map[string]map[string]interface{}{
+			"routers":     mergeRouters(built, "router"),
+			"services":    mergeObjects(built, "service"),
+			"middlewares": mergeObjects(built, "middleware"),
 		},
-		labelled: labelledHTTP.objects(),
 		problems: problems,
 	}
-	tcp := labelledTCP.objects()
+	tcp := map[string]map[string]interface{}{
+		"routers":     mergeRouters(built, "TCP router"),
+		"services":    tcpServices,
+		"middlewares": mergeObjects(built, "TCP middleware"),
+	}
 	if len(tcp["routers"]) > 0 || len(tcp["services"]) > 0 || len(tcp["middlewares"]) > 0 {
 		cfg.tcp = tcp
 	}
 	return cfg
+}
+
+// buildService builds the configuration of one service, nil if it isn't to be
+// routed, and returns the names of its labels that are ignored.
+func buildService(inst instance, svc StouterService) (*labelledConfig, []string, error) {
+	// Before looking whether it is enabled, as that may be what is misspelt.
+	labels, ignored, err := routingLabels(svc.Meta)
+	if err != nil {
+		return nil, nil, err
+	}
+	enabled, err := serviceEnabled(inst, svc)
+	if err != nil || !enabled {
+		return nil, nil, err
+	}
+	if len(labels) > 0 {
+		cfg, err := buildLabelled(inst, svc, labels)
+		return cfg, ignored, err
+	}
+	router, err := defaultRouter(inst, svc)
+	if err != nil {
+		return nil, nil, err
+	}
+	service, err := defaultService(svc)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &labelledConfig{defaultRouter: router, defaultService: service}, ignored, nil
 }
 
 // defaultKey names the router and the service of one that no labels name.
@@ -524,6 +513,12 @@ func defaultKey(inst instance, svc StouterService) string {
 // defaultRule matches the service's domains or, if it has none, what the
 // instance's template says.
 func defaultRule(inst instance, svc StouterService) (string, error) {
+	// A quote in one would end the rule's string, and make the rest a rule.
+	for _, name := range append([]string{svc.Name}, svc.Domains...) {
+		if strings.ContainsAny(name, "`\"\\") {
+			return "", fmt.Errorf("%q can't be a hostname", name)
+		}
+	}
 	if len(svc.Domains) > 0 {
 		parts := make([]string, len(svc.Domains))
 		for i, d := range svc.Domains {
@@ -578,7 +573,11 @@ func defaultService(svc StouterService) (*Service, error) {
 // could make the URL that of another server.
 func serverURL(svc StouterService, scheme string) (string, error) {
 	if scheme == "" {
-		scheme = svc.Meta[metaSchemeKey]
+		for _, key := range sortedKeys(svc.Meta) {
+			if strings.EqualFold(key, metaSchemeKey) {
+				scheme = svc.Meta[key]
+			}
+		}
 	}
 	if scheme == "" {
 		scheme = "http"

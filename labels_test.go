@@ -328,7 +328,7 @@ func TestTCPLabelsOfSeveralServices(t *testing.T) {
 		t.Errorf("not merged: %s %v", got, cfg.problems)
 	}
 	_, cfg = tcp(t, inst, svcWith("a", "h:1", db("1")), svcWith("b", "h:2", db("2")))
-	expectProblem(t, cfg.problems, `TCP service "db" is defined differently`)
+	expectProblem(t, cfg.problems, `TCP service "db" in its labels is defined differently`)
 
 	// Another service's default.
 	got, cfg = tcp(t, inst,
@@ -337,7 +337,7 @@ func TestTCPLabelsOfSeveralServices(t *testing.T) {
 	if !strings.Contains(got, `"stouter-home-a":{"loadBalancer":{"servers":[{"address":"h:1"}]}}`) {
 		t.Errorf("taken over: %s", got)
 	}
-	expectProblem(t, cfg.problems, `TCP service "stouter-home-a" is another service's`)
+	expectProblem(t, cfg.problems, `service "b": not routed`, `TCP service "stouter-home-a" in its labels is another service's`)
 }
 
 func TestLabelsOfSeveralServices(t *testing.T) {
@@ -351,9 +351,10 @@ func TestLabelsOfSeveralServices(t *testing.T) {
 		t.Errorf("the same twice: %v %v", got, problems)
 	}
 
-	// The third is no more right than the first two.
+	// The third is no more right than the first two. None is routed: a router
+	// may have needed the middleware.
 	got, problems = build(t, inst, svcWith("a", "h:1", prefix("/x")), svcWith("b", "h:2", prefix("/y")), svcWith("c", "h:3", prefix("/x")))
-	if len(got["middlewares"]) != 0 || len(got["routers"]) != 3 {
+	if len(got["middlewares"]) != 0 || len(got["routers"]) != 0 || len(problems) != 3 {
 		t.Errorf("a clash: %v", got)
 	}
 	expectProblem(t, problems, `service "b"`, `middleware "m"`, `differently by instance "home": service "a"`)
@@ -366,8 +367,10 @@ func TestLabelsOfSeveralServices(t *testing.T) {
 	if strings.Contains(got["routers"]["stouter-home-a"], "evil") || !strings.Contains(got["services"]["stouter-home-a"], "h:1") {
 		t.Errorf("taken over: %v", got)
 	}
-	expectProblem(t, problems, `service "b"`, `router "stouter-home-a"`)
-	expectProblem(t, problems, `service "b"`, `service "stouter-home-a"`)
+	expectProblem(t, problems, `service "b": not routed`, `router "stouter-home-a"`)
+	if len(got["routers"]) != 1 || len(got["services"]) != 1 {
+		t.Errorf("not only a's: %v", got)
+	}
 }
 
 // The same service in two instances, or two alike, share a name's servers.
@@ -394,7 +397,7 @@ func TestLabelledServicesMerge(t *testing.T) {
 	if len(got["services"]) != 0 {
 		t.Errorf("a clash: %v", got)
 	}
-	expectProblem(t, problems, `service "other"`, `service "api" is defined differently`)
+	expectProblem(t, problems, `service "other"`, `service "api" in its labels is defined differently`)
 }
 
 func TestAllowedLabels(t *testing.T) {
@@ -418,7 +421,7 @@ func TestAllowedLabels(t *testing.T) {
 		{[]string{"http.routers.*.tls.domains"}, domain, true},
 		{[]string{"http.routers.*.tls.options"}, domain, false},
 	} {
-		got, problems := build(t, labelInstance(t, "home", c.allowed...), svcWith("api", "h:1", map[string]string{c.label: "x"}))
+		got, problems := build(t, labelInstance(t, "home", c.allowed...), svcWith("api", "h:1", map[string]string{c.label: "x@file"}))
 		if (len(got["routers"]) == 1) != c.wantAllowed || (len(problems) == 0) != c.wantAllowed {
 			t.Errorf("%v, %s: %v %v", c.allowed, c.label, got, problems)
 		}
@@ -559,6 +562,7 @@ func TestSchemes(t *testing.T) {
 	} {
 		for _, meta := range []map[string]string{
 			{"traefik.scheme": scheme},
+			{"Traefik.Scheme": scheme},
 			{"traefik.scheme": scheme, "traefik.http.middlewares.m.addprefix.prefix": "/x"},
 			{"traefik.http.services.s.loadbalancer.server.scheme": scheme},
 		} {
@@ -586,6 +590,7 @@ func TestSchemes(t *testing.T) {
 func TestMisspeltLabels(t *testing.T) {
 	for _, label := range []string{
 		"traefik.https.routers.a.middlewares", "traefik.httpx", "traefik.tcpp.x", "traefik.enabled", "traefik.enable ", "Traefik.Enabled",
+		"traefik.htttp.routers.a.middlewares", "traefik..http.routers.a.middlewares", " traefik.http.routers.a.middlewares", "traefik.shceme",
 	} {
 		got, problems := build(t, labelInstance(t, "home"), svcWith("a", "h:1", map[string]string{label: "false"}))
 		if len(got["routers"]) != 0 {
@@ -593,6 +598,12 @@ func TestMisspeltLabels(t *testing.T) {
 		}
 		expectProblem(t, problems, "not routed", "misspelt")
 	}
+
+	// Also if that is why it is hidden.
+	hidden := labelInstance(t, "home")
+	hidden.hidden = true
+	_, problems := build(t, hidden, svcWith("a", "h:1", map[string]string{"traefik.enabled": "true"}))
+	expectProblem(t, problems, "traefik.enabled", "misspelt")
 }
 
 func TestOnOffLabels(t *testing.T) {
@@ -646,7 +657,7 @@ func TestSameRouterInTwoInstances(t *testing.T) {
 	_, problems = build(t, a,
 		svcWith("x", "h:1", map[string]string{"traefik.http.routers.r.rule": "Host(`x`)"}),
 		svcWith("y", "h:2", map[string]string{"traefik.http.routers.r.rule": "Host(`y`)"}))
-	expectProblem(t, problems, `router "r" is defined differently`)
+	expectProblem(t, problems, `router "r" in its labels is defined differently`)
 }
 
 func TestProblemsAreStable(t *testing.T) {
@@ -671,5 +682,170 @@ func TestBigNumbers(t *testing.T) {
 	}
 	if _, err := decodeScalar(&labelNode{value: "3000000000"}, "int64"); err != nil {
 		t.Errorf("int64: %v", err)
+	}
+}
+
+// If Traefik drops a service's router for /admin, which has authentication,
+// its router for the rest would match /admin. So all of the service goes.
+func TestLostRouterOrMiddlewareExposesNothing(t *testing.T) {
+	inst := labelInstance(t, "home")
+	victim := svcWith("victim", "h:1", map[string]string{
+		"traefik.http.routers.pub.rule":                    "Host(`v`)",
+		"traefik.http.routers.adm.rule":                    "Host(`v`) && PathPrefix(`/admin`)",
+		"traefik.http.routers.adm.middlewares":             "chain",
+		"traefik.http.middlewares.chain.chain.middlewares": "auth, x@file",
+	})
+	auth := func(value string) map[string]string {
+		return map[string]string{"traefik.http.middlewares.auth.basicauth.users": value}
+	}
+	bystander := svcWith("bystander", "h:9", nil)
+
+	got, problems := build(t, inst, victim, bystander, svcWith("auth", "h:2", auth("a:b")))
+	if len(problems) != 0 || len(got["routers"]) != 4 {
+		t.Fatalf("%v %v", got, problems)
+	}
+	disabled := auth("a:b")
+	disabled["traefik.enable"] = "false"
+	misspelt := auth("a:b")
+	misspelt["traefik.http.middlewares.auth.basicauth.user"] = "x"
+	for name, others := range map[string][]StouterService{
+		"no auth":        nil,
+		"auth disabled":  {svcWith("auth", "h:2", disabled)},
+		"auth misspelt":  {svcWith("auth", "h:2", misspelt)},
+		"two auths":      {svcWith("auth", "h:2", auth("a:b")), svcWith("z", "h:3", auth("c:d"))},
+		"another router": {svcWith("auth", "h:2", auth("a:b")), svcWith("z", "h:3", map[string]string{"traefik.http.routers.adm.priority": "1"})},
+		"another chain":  {svcWith("auth", "h:2", auth("a:b")), svcWith("z", "h:3", map[string]string{"traefik.http.middlewares.chain.chain.middlewares": "x@file"})},
+	} {
+		got, problems := build(t, inst, append(others, victim, bystander)...)
+		for _, router := range got["routers"] {
+			if strings.Contains(router, "Host(`v`)") {
+				t.Errorf("%s: routed: %s", name, router)
+			}
+		}
+		if got["routers"]["stouter-home-bystander"] == "" {
+			t.Errorf("%s: the bystander isn't routed", name)
+		}
+		expectProblem(t, problems, `service "victim": not routed`)
+	}
+
+	// Likewise for services, and TCP.
+	for _, meta := range []map[string]string{
+		{"traefik.http.routers.r.service": "gone"},
+		{"traefik.http.middlewares.e.errors.service": "gone"},
+		{"traefik.tcp.routers.r.rule": "HostSNI(`*`)", "traefik.tcp.routers.r.entrypoints": "x", "traefik.tcp.routers.r.middlewares": "gone"},
+		{"traefik.tcp.routers.r.rule": "HostSNI(`*`)", "traefik.tcp.routers.r.entrypoints": "x", "traefik.tcp.routers.r.service": "gone"},
+	} {
+		got, problems := build(t, inst, svcWith("a", "h:1", meta))
+		if len(got["routers"]) != 0 {
+			t.Errorf("%v: %v", meta, got)
+		}
+		expectProblem(t, problems, "not routed", `"gone", which no service that is routed defines`)
+	}
+	// One can use another service's default.
+	got, problems = build(t, inst, bystander, svcWith("a", "h:1", map[string]string{"traefik.http.routers.r.service": "stouter-home-bystander"}))
+	if len(problems) != 0 || len(got["routers"]) != 2 {
+		t.Errorf("%v %v", got, problems)
+	}
+}
+
+// A router renamed for its instance doesn't replace one of that name.
+func TestRenamedRouterClash(t *testing.T) {
+	a, b := labelInstance(t, "a"), labelInstance(t, "b")
+	meta := map[string]string{"traefik.http.routers.api.priority": "1"}
+	got, problems := parse(t, buildDynamicConfig([]instance{a, b}, map[string][]StouterService{
+		"a": {svcWith("api", "h:1", meta), svcWith("other", "h:3", map[string]string{"traefik.http.routers.api-b.rule": "Host(`o`)"})},
+		"b": {svcWith("api", "h:2", meta)},
+	}))
+	if len(problems) != 0 || len(got["routers"]) != 3 || !strings.Contains(got["routers"]["api-b"], "Host(`o`)") || got["routers"]["api-b-b"] == "" {
+		t.Errorf("%v %v", got, problems)
+	}
+}
+
+// Numbers that would crash Traefik.
+func TestLimits(t *testing.T) {
+	redis, auth := "traefik.http.middlewares.m.ratelimit.redis.", "traefik.http.middlewares.m.forwardauth."
+	for _, c := range []struct {
+		label, value string
+		ok           bool
+	}{
+		{redis + "poolsize", "-1", false}, {redis + "poolsize", "100000", false}, {redis + "poolsize", "50", true},
+		{redis + "minidleconns", "2147483648", false}, {redis + "maxactiveconns", "2147483648", false},
+		{auth + "maxbodysize", "200000000000", false}, {auth + "maxresponsebodysize", "60000000000", false},
+		{auth + "maxbodysize", "-1", true}, {auth + "maxresponsebodysize", "1048576", true},
+	} {
+		got, problems := build(t, labelInstance(t, "home"), svcWith("a", "h:1", map[string]string{c.label: c.value}))
+		if (len(got["routers"]) == 1) != c.ok || (len(problems) == 0) != c.ok {
+			t.Errorf("%s=%s: %v %v", c.label, c.value, got, problems)
+		}
+	}
+	// The table is by names from the schema.
+	for name := range labelLimits {
+		dot := strings.LastIndex(name, ".")
+		found := false
+		for _, field := range labelSchema[name[:dot]].Fields {
+			found = found || field.JSON == name[dot+1:]
+		}
+		if !found {
+			t.Errorf("no setting %s", name)
+		}
+	}
+}
+
+func TestHugeLabels(t *testing.T) {
+	inst := labelInstance(t, "home")
+	start := time.Now()
+	_, problems := build(t, inst, svcWith("a", "h:1", map[string]string{"traefik.http.routers.x.middlewares" + strings.Repeat(".a", 160000): "x"}))
+	expectProblem(t, problems, "not routed", "longer than")
+	if len(problems[0]) > 300 {
+		t.Errorf("logs %d characters", len(problems[0]))
+	}
+	many := make(map[string]string)
+	for i := 0; i < 50000; i++ {
+		many["traefik.http.middlewares.m.headers.customrequestheaders.x"+strconv.Itoa(i)] = "x"
+	}
+	_, problems = build(t, inst, svcWith("a", "h:1", many))
+	expectProblem(t, problems, "not routed", "more than")
+
+	// Each uses the next one's, and the last one's isn't there.
+	var services []StouterService
+	for i := 0; i < 5000; i++ {
+		services = append(services, svcWith(strconv.Itoa(i), "h:1", map[string]string{
+			"traefik.http.middlewares.m" + strconv.Itoa(i) + ".chain.middlewares": "m" + strconv.Itoa(i+1),
+		}))
+	}
+	got, problems := build(t, inst, services...)
+	if len(got["routers"]) != 0 || len(problems) != 5000 {
+		t.Errorf("%d routers, %d problems", len(got["routers"]), len(problems))
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %v", took)
+	}
+}
+
+func TestHealthCheckPort(t *testing.T) {
+	for _, meta := range []map[string]string{
+		{"traefik.http.services.s.loadbalancer.healthcheck.port": "9"},
+		{"traefik.tcp.services.s.loadbalancer.healthcheck.port": "9"},
+	} {
+		got, problems := build(t, labelInstance(t, "home"), svcWith("a", "h:1", meta))
+		if len(got["services"]) != 0 {
+			t.Errorf("%v", got)
+		}
+		expectProblem(t, problems, "not routed", "health check's port")
+	}
+}
+
+// A quote in a domain or name can't add to the rule.
+func TestQuotesInHostnames(t *testing.T) {
+	bad := "zz`) || PathPrefix(`/"
+	for _, svc := range []StouterService{
+		{Name: "a", Address: "h:1", Domains: []string{"ok", bad}},
+		{Name: bad, Address: "h:1"},
+	} {
+		got, problems := build(t, labelInstance(t, "home"), svc)
+		if len(got["routers"]) != 0 {
+			t.Errorf("%v", got)
+		}
+		expectProblem(t, problems, "not routed", "can't be a hostname")
 	}
 }

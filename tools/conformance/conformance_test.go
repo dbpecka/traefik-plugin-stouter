@@ -123,6 +123,9 @@ func settings(t *testing.T, st reflect.Type, prefix string) []labelCase {
 			continue
 		}
 		path := prefix + "." + strings.ToLower(f.Name)
+		if strings.HasSuffix(path, ".healthcheck.port") {
+			continue // The plugin refuses it.
+		}
 		if name := f.Tag.Get("label-slice-as-struct"); name != "" {
 			cases = append(cases, settings(t, deref(ft.Elem()), prefix+"."+name)...)
 			continue
@@ -139,6 +142,12 @@ func settings(t *testing.T, st reflect.Type, prefix string) []labelCase {
 			one(path, "7") // Seconds.
 		case ft.Kind() == reflect.Struct:
 			cases = append(cases, settings(t, ft, path)...)
+		case f.Name == "Service" && ft.Kind() == reflect.String:
+			one(path, "a@file") // The plugin refuses those that aren't there.
+			one(path, "")
+		case f.Name == "Middlewares" && ft.Kind() == reflect.Slice:
+			one(path, "a@file, b@file,c@file")
+			one(path, "")
 		case strings.HasSuffix(path, ".server.scheme"):
 			one(path, "h2c") // The plugin refuses those Traefik doesn't know.
 			one(path, "")
